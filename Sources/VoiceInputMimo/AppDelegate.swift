@@ -1545,11 +1545,10 @@ extension AppDelegate: JobRunner {
         // speech isn't lost.
         let refiner = LLMRefiner.shared
         if refiner.isEnabled && refiner.isConfigured {
-            // LLM failure path — record + finalize the tracer, then paste
-            // raw ASR. We persist eagerly so a follow-up recording's tracer
-            // begin() doesn't discard this trace.
-            job.tracer.recordError("LLM failed")
-            job.tracer.recordFinal(asr)
+            // LLM failure path — archive + record, finalize the tracer, then
+            // paste raw ASR. We persist eagerly so a follow-up recording's
+            // tracer begin() doesn't discard this trace.
+            LLMFailureFallback.archiveAndRecord(asr: asr, tracer: job.tracer, archive: ClipboardArchive.shared)
             job.tracer.finalize()
             injectImmediately(asr)
         } else {

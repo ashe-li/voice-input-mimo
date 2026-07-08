@@ -192,4 +192,90 @@ final class LLMRefineRetryTests: XCTestCase {
         refiner.executeRetryIfCurrent(generation: refiner.currentGeneration) { ran = true }
         XCTAssertTrue(ran)
     }
+
+    // MARK: - P0-5c: cancel-path resume decision (`resumeOnCancel`)
+
+    /// `force: true` attempts (workflow steps, Settings/Prompts previews) have
+    /// no job queue to bring them back — a mid-flight cancel must resume with
+    /// a failure rather than the job-queue's silent early return, or a
+    /// workflow step's `withCheckedThrowingContinuation` hangs forever.
+    func testCancelOutcome_ResumeOnCancelTrue_ReturnsCancelledFailure() {
+        switch LLMRefiner.cancelOutcome(resumeOnCancel: true) {
+        case .some(.failure(let error)):
+            XCTAssertTrue(error is LLMRefiner.RefinerError)
+        default:
+            XCTFail("resumeOnCancel: true must resume with a failure")
+        }
+    }
+
+    /// The default job-queue path (force: false) keeps the pre-existing silent
+    /// early return — the caller requeues the job, so firing completion here
+    /// would mutate overlay state belonging to the new in-flight segment.
+    func testCancelOutcome_ResumeOnCancelFalse_ReturnsNil() {
+        XCTAssertNil(LLMRefiner.cancelOutcome(resumeOnCancel: false))
+    }
+
+    // MARK: - P0-2: empty LLM content must not be dressed up with the suffix
+
+    private func chatCompletionData(content: String) -> Data {
+        let json: [String: Any] = [
+            "choices": [["message": ["content": content]]],
+        ]
+        return try! JSONSerialization.data(withJSONObject: json)
+    }
+
+    /// claudeCode mode appends a zh-TW suffix template to real output. When
+    /// the LLM returns empty content, handing back `refined + suffix` would
+    /// look like a real (silently-lossy) result — the fix must short-circuit
+    /// to `.success("")` before the suffix is appended, so AppDelegate's
+    /// `refined.isEmpty ? asr : refined` rescue kicks in.
+    func testHandleRefineResponse_EmptyContent_DoesNotAppendSuffix() {
+        let exp = expectation(description: "completion fired")
+        var captured: Result<String, Error>?
+        LLMRefiner.handleRefineResponse(
+            data: chatCompletionData(content: "  "),
+            error: nil,
+            suffixToAppend: "\n---\nReply in Traditional Chinese (zh-TW).",
+            modeLabel: "claudeCode",
+            text: "hello",
+            logTag: ""
+        ) { result in
+            captured = result
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.0)
+
+        switch captured {
+        case .success(let text):
+            XCTAssertEqual(text, "", "empty content must short-circuit to \"\" — not \"\" + suffix")
+        default:
+            XCTFail("expected .success(\"\")")
+        }
+    }
+
+    /// Sanity check that non-empty content is unaffected: claudeCode mode
+    /// still appends its suffix as before.
+    func testHandleRefineResponse_NonEmptyContent_StillAppendsSuffix() {
+        let exp = expectation(description: "completion fired")
+        var captured: Result<String, Error>?
+        LLMRefiner.handleRefineResponse(
+            data: chatCompletionData(content: "hello world"),
+            error: nil,
+            suffixToAppend: "\n---\nsuffix",
+            modeLabel: "claudeCode",
+            text: "hi",
+            logTag: ""
+        ) { result in
+            captured = result
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.0)
+
+        switch captured {
+        case .success(let text):
+            XCTAssertEqual(text, "hello world\n---\nsuffix")
+        default:
+            XCTFail("expected .success with suffix appended")
+        }
+    }
 }

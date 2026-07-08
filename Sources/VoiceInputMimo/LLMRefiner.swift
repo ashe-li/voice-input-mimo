@@ -111,6 +111,22 @@ final class LLMRefiner {
 
     private var currentTask: URLSessionDataTask?
 
+    /// The in-flight workflow chain, if any (contextAware → workflow dispatch).
+    /// Held so `cancel()` can cancel it — otherwise an interrupting segment
+    /// would leave `WorkflowExecutor.execute` running to fire a stale
+    /// completion for a job that's already been requeued.
+    ///
+    /// `refine()` can be invoked off the main queue (ASR-completion callback,
+    /// job queue), so the assignment is hopped to main explicitly (see the
+    /// `.workflow` dispatch case) rather than written from whatever thread the
+    /// caller is on — `cancel()` always runs on main, and this var must only
+    /// ever be touched from one queue. Residual gap: a `cancel()` that lands
+    /// between `Task { … }` creation and that hop still misses the new task
+    /// (it's created — and starts running — before it's assigned here);
+    /// closing that fully needs the same generation-guard treatment as
+    /// `armRetry`, deferred to the @MainActor migration follow-up (AD-2).
+    private var currentWorkflowTask: Task<Void, Never>?
+
     /// The scheduled 503 retry, if one is pending its `Retry-After` wait. Held so
     /// `cancel()` can drop it when an interrupting segment preempts the job —
     /// otherwise the wait would fire a stale retry after the job was requeued.
@@ -225,12 +241,24 @@ final class LLMRefiner {
             resolvedMode = m
         case .workflow(let workflow):
             let inputText = text
-            Task {
+            let task = Task {
                 let result = await WorkflowExecutor.shared.execute(
                     workflow: workflow,
                     input: inputText
                 )
-                completion(.success(result.finalOutput))
+                // Cancelled mid-chain (cancel() bumped this task): caller will
+                // resume the job later, same silent-early-return semantics as
+                // the single-mode NSURLErrorCancelled path in handleCompletion —
+                // don't fire a stale completion for a superseded segment.
+                if Task.isCancelled { return }
+                await MainActor.run { completion(Self.workflowCompletionResult(result)) }
+            }
+            // `refine()` may be running on a background thread here (ASR
+            // callback / job queue) — hop the assignment to main so
+            // `currentWorkflowTask` is only ever written from the same queue
+            // `cancel()` reads/writes it from (see the property's doc comment).
+            DispatchQueue.main.async { [weak self] in
+                self?.currentWorkflowTask = task
             }
             return
         case .workflowMissing(let workflowId):
@@ -300,7 +328,8 @@ final class LLMRefiner {
             profileLabel: activeProfile?.id ?? "<none>",
             suffixToAppend: suffixToAppend,
             isRetry: false,
-            generation: generation
+            generation: generation,
+            resumeOnCancel: force
         )
         performRefineRequest(attempt, completion: completion)
     }
@@ -323,6 +352,13 @@ final class LLMRefiner {
         /// Send-time generation; preserved across the retry so a superseded job's
         /// retry is still dropped by the generation guard.
         let generation: Int
+        /// Mirrors the caller's `force` flag. `force: true` callers (workflow
+        /// steps via `WorkflowExecutor`, Settings/Prompts "Test" previews) are
+        /// explicit one-shot requests, not the silent job-queue background
+        /// path — a cancel mid-flight must still resume them (with a failure)
+        /// rather than the job-queue's silent early return, so a workflow
+        /// step's `withCheckedThrowingContinuation` doesn't hang forever.
+        let resumeOnCancel: Bool
 
         /// The one-shot retry: same request re-sent via the default (non-quick)
         /// queue with `isRetry` set.
@@ -332,7 +368,7 @@ final class LLMRefiner {
                 model: model, temperature: temperature, maxTokens: maxTokens,
                 gatewayMode: LLMRefiner.retryGatewayMode, modeLabel: modeLabel,
                 profileLabel: profileLabel, suffixToAppend: suffixToAppend,
-                isRetry: true, generation: generation
+                isRetry: true, generation: generation, resumeOnCancel: resumeOnCancel
             )
         }
     }
@@ -341,8 +377,15 @@ final class LLMRefiner {
     /// handling lives in `handleCompletion` so this stays focused on send.
     ///
     /// Retry state (`currentTask`, `pendingRetryWork`, `generation`) is mutated
-    /// only on the main queue — the job queue drives refine on main and `cancel()`
-    /// runs on main, so there is no cross-thread race with an interrupting segment.
+    /// here on whatever queue called `refine()`, and by `cancel()` on main. For
+    /// the top-level job-queue path that's main both times, so there's no race
+    /// in practice — but a `force: true` workflow step reaches here via
+    /// `WorkflowExecutor.execute()`'s async chain, which runs on the
+    /// cooperative thread pool, not main. That's a pre-existing architectural
+    /// gap (predates this file's workflow support), not a regression from any
+    /// single change here; closing it needs the same main-confinement treatment
+    /// applied to `currentWorkflowTask`, deferred to the @MainActor migration
+    /// follow-up (AD-2).
     private func performRefineRequest(
         _ attempt: RefineAttempt,
         completion: @escaping (Result<String, Error>) -> Void
@@ -401,9 +444,18 @@ final class LLMRefiner {
     ) {
         // Cancelled mid-flight: caller (RecordingJobQueue) will resume this job
         // later. Don't fire completion — the JobRunner callback would mutate
-        // overlay state belonging to the new in-flight segment.
+        // overlay state belonging to the new in-flight segment. Exception:
+        // `resumeOnCancel` attempts (force: true — workflow steps, Settings/
+        // Prompts previews) have no job queue to resume them; a workflow step
+        // in particular is blocked on `withCheckedThrowingContinuation` and
+        // must be resumed or it hangs forever, leaking the chain.
         let nsErr = error as NSError?
-        if nsErr?.code == NSURLErrorCancelled { return }
+        if nsErr?.code == NSURLErrorCancelled {
+            if let outcome = Self.cancelOutcome(resumeOnCancel: attempt.resumeOnCancel) {
+                DispatchQueue.main.async { completion(outcome) }
+            }
+            return
+        }
 
         let http = response as? HTTPURLResponse
         let decision = Self.decideRetry(
@@ -431,8 +483,9 @@ final class LLMRefiner {
     /// Parse a chat-completions response and fire `completion` on the main queue.
     /// Extracted from the request closure so `performRefineRequest` stays focused
     /// on send + retry orchestration. No instance state — the file-level `logger`
-    /// is global — so it stays a static helper.
-    private static func handleRefineResponse(
+    /// is global — so it stays a static helper. Internal for tests (see
+    /// `decideRetry` / `armRetry` for the same seam pattern).
+    static func handleRefineResponse(
         data: Data?,
         error: Error?,
         suffixToAppend: String,
@@ -472,6 +525,15 @@ final class LLMRefiner {
             logger.warning("\(logTag)empty content. finish=\(finishReason) usage=\(String(describing: usage ?? [:]))")
         }
         let refined = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Empty LLM output must not be dressed up with the mode's suffix —
+        // claudeCode's zh-TW suffix template alone would look like a real
+        // (silently-lossy) result. Hand back "" so the caller (AppDelegate)
+        // rescues to the raw ASR text, same as refine/structure already do
+        // (their suffixToAppend is "" so finalText was "" here anyway).
+        if refined.isEmpty {
+            DispatchQueue.main.async { completion(.success("")) }
+            return
+        }
         let finalText = suffixToAppend.isEmpty ? refined : "\(refined)\(suffixToAppend)"
         logger.debug("\(logTag)Refined (\(modeLabel)): '\(text)' -> '\(refined)' (suffix=\(suffixToAppend.count) chars)")
         DispatchQueue.main.async { completion(.success(finalText)) }
@@ -516,6 +578,8 @@ final class LLMRefiner {
         currentTask = nil
         pendingRetryWork?.cancel()
         pendingRetryWork = nil
+        currentWorkflowTask?.cancel()
+        currentWorkflowTask = nil
     }
 
     // MARK: - Mode dispatch
@@ -566,6 +630,16 @@ final class LLMRefiner {
             }
             return .workflowMissing(workflowId: id)
         }
+    }
+
+    /// Map a finished workflow chain to the `refine()` completion outcome. A
+    /// failed step (P0-5a) must surface as `.failure` — the previous behavior
+    /// always completed with `.success(finalOutput)`, silently handing the
+    /// last-good-step fallback text to the caller as if the chain succeeded.
+    /// Extracted so the mapping is unit-testable without driving
+    /// `WorkflowExecutor.shared`'s real (URLSession-backed) singleton refiner.
+    static func workflowCompletionResult(_ result: WorkflowExecutionResult) -> Result<String, Error> {
+        result.didFail ? .failure(RefinerError.workflowFailed) : .success(result.finalOutput)
     }
 
     /// Convert ToneMatch + DispatchDecision into the persisted Routing
@@ -741,6 +815,18 @@ final class LLMRefiner {
         return .retry(afterSeconds: parseRetryAfter(retryAfterHeader))
     }
 
+    /// Decide the cancel-path outcome for `handleCompletion`. `resumeOnCancel`
+    /// attempts (force: true) must resume with a failure — their caller has no
+    /// job queue to bring the request back, and a workflow step in particular
+    /// is blocked on `withCheckedThrowingContinuation` and would hang forever
+    /// otherwise. Everything else (the silent job-queue path) returns nil so
+    /// `handleCompletion` skips firing `completion`, matching the pre-existing
+    /// "caller will resume this job" semantics. Extracted so this branching is
+    /// unit-testable without a real cancelled `URLSessionDataTask`.
+    static func cancelOutcome(resumeOnCancel: Bool) -> Result<String, Error>? {
+        resumeOnCancel ? .failure(RefinerError.cancelled) : nil
+    }
+
     /// Parse a `Retry-After` delta-seconds value, defensively. Missing /
     /// non-numeric (including the HTTP-date form we don't support) and negative
     /// values fall back to the default wait; oversized values clamp to the upper
@@ -847,11 +933,15 @@ final class LLMRefiner {
     enum RefinerError: LocalizedError {
         case invalidURL
         case invalidResponse
+        case workflowFailed
+        case cancelled
 
         var errorDescription: String? {
             switch self {
             case .invalidURL: return "Invalid API base URL"
             case .invalidResponse: return "Invalid response from LLM API"
+            case .workflowFailed: return "Workflow step failed"
+            case .cancelled: return "Request cancelled"
             }
         }
     }

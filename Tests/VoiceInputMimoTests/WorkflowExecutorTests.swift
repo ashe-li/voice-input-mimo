@@ -148,4 +148,72 @@ final class WorkflowExecutorTests: XCTestCase {
         XCTAssertEqual(WorkflowStepMode.claudeCode.refineMode, .claudeCode)
         XCTAssertEqual(WorkflowStepMode.structure.refineMode, .structure)
     }
+
+    // MARK: - P0-5a: LLMRefiner's workflow-dispatch → completion mapping
+
+    /// A failed chain must map to `.failure`, not the old behavior of always
+    /// handing back `.success(finalOutput)` — silently disguising the
+    /// last-good-step fallback text as a successful refine.
+    func testWorkflowCompletionResult_DidFail_MapsToFailure() {
+        let result = WorkflowExecutionResult(
+            finalOutput: "step-1 output",
+            stepOutputs: [
+                WorkflowStepOutput(stepId: "s0", mode: .refine, output: "step-1 output", succeeded: true),
+                WorkflowStepOutput(stepId: "s1", mode: .structure, output: "step-1 output", succeeded: false),
+            ],
+            failedAtStep: 1
+        )
+        switch LLMRefiner.workflowCompletionResult(result) {
+        case .failure(let error):
+            XCTAssertTrue(error is LLMRefiner.RefinerError)
+        case .success:
+            XCTFail("didFail result must map to .failure")
+        }
+    }
+
+    func testWorkflowCompletionResult_Succeeded_MapsToSuccessWithFinalOutput() {
+        let result = WorkflowExecutionResult(
+            finalOutput: "all steps ok",
+            stepOutputs: [
+                WorkflowStepOutput(stepId: "s0", mode: .refine, output: "all steps ok", succeeded: true),
+            ],
+            failedAtStep: nil
+        )
+        switch LLMRefiner.workflowCompletionResult(result) {
+        case .success(let text):
+            XCTAssertEqual(text, "all steps ok")
+        case .failure:
+            XCTFail("successful result must map to .success")
+        }
+    }
+
+    // MARK: - P0-5c: mid-workflow cancel must not hang
+
+    /// Simulates the post-fix continuation behavior: a cancelled in-flight
+    /// LLM call now resumes the workflow step's continuation with
+    /// `RefinerError.cancelled` instead of never resuming it (the pre-fix bug
+    /// left `withCheckedThrowingContinuation` hanging forever). `execute()`
+    /// must catch it like any other step failure and return promptly — bound
+    /// by an expectation/timeout so a regression (a real hang) fails fast
+    /// instead of freezing the whole test run.
+    func testMidChainCancelledError_ExecuteReturnsCleanlyWithoutHanging() {
+        let refiner: WorkflowRefiner = { text, mode in
+            if mode == .structure {
+                throw LLMRefiner.RefinerError.cancelled
+            }
+            return "\(text)|\(mode.rawValue)"
+        }
+        let exec = WorkflowExecutor(refiner: refiner)
+        let exp = expectation(description: "execute() resolved without hanging")
+        var captured: WorkflowExecutionResult?
+        Task {
+            captured = await exec.execute(workflow: wf([.refine, .structure, .claudeCode]), input: "x")
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(captured?.failedAtStep, 1)
+        XCTAssertEqual(captured?.finalOutput, "x|refine", "falls back to the last succeeded step's output")
+        XCTAssertEqual(captured?.stepOutputs.count, 2, "step 2 must not run after the cancel")
+    }
 }

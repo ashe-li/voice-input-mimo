@@ -112,15 +112,14 @@ final class ClipboardArchiveViewModelTests: XCTestCase {
     }
 
     func test_restore_callsArchiveAndReturnsResult() {
-        let archive = MockClipboardArchive(entries: [
-            entry("2026-05-10T10:00:00Z", .session, "hello")
-        ])
+        let target = entry("2026-05-10T10:00:00Z", .session, "hello")
+        let archive = MockClipboardArchive(entries: [target])
         let vm = ClipboardArchiveViewModel(archive: archive)
         vm.now = { iso("2026-05-10T11:00:00Z") }
         vm.reload()
         let item = vm.entries.first!
         XCTAssertTrue(vm.restore(item))
-        XCTAssertEqual(archive.restoreCallIndices, [0])
+        XCTAssertEqual(archive.restoreMatchCalls, [target])
     }
 
     func test_delete_reloadsArchive_andDropsEntry() {
@@ -135,6 +134,29 @@ final class ClipboardArchiveViewModelTests: XCTestCase {
         vm.delete(first)
         XCTAssertEqual(vm.entries.count, 1)
         XCTAssertEqual(vm.entries.first?.content, "b")
+    }
+
+    /// P0-4 regression: a stale positional index must never delete the
+    /// wrong entry. If a new entry is saved to the underlying archive after
+    /// the History window loaded (without a `reload()`), the loaded item's
+    /// `index` (0) now points at the prepended entry instead of the one the
+    /// user actually selected. `delete(_:)` must find the selected entry by
+    /// identity (timestamp + kind + content + traceId), not by that stale
+    /// index, or it deletes the wrong (shifted-in) neighbor.
+    func test_delete_afterPrepend_removesSelectedEntryNotPositionalNeighbor() {
+        let original = entry("2026-05-10T10:00:00Z", .session, "original")
+        let archive = MockClipboardArchive(entries: [original])
+        let vm = ClipboardArchiveViewModel(archive: archive)
+        vm.now = { iso("2026-05-10T11:00:00Z") }
+        vm.reload()
+        let loadedItem = vm.entries.first!  // index 0, content "original"
+
+        archive.prepend(entry("2026-05-10T10:30:00Z", .clipboard, "prepended"))
+
+        vm.delete(loadedItem)
+
+        XCTAssertFalse(archive.entries().contains(original))
+        XCTAssertTrue(archive.entries().contains { $0.content == "prepended" })
     }
 
     func test_clearAll_emptiesArchive() {
@@ -285,7 +307,9 @@ final class ClipboardArchiveViewModelTests: XCTestCase {
 final class MockClipboardArchive: ClipboardArchiveProviding, @unchecked Sendable {
     private var stored: [ClipboardArchive.Entry]
     var restoreCallIndices: [Int] = []
+    var restoreMatchCalls: [ClipboardArchive.Entry] = []
     var deleteCallIndices: [Int] = []
+    var deleteMatchCalls: [ClipboardArchive.Entry] = []
     var clearCalls: Int = 0
     var archiveURL: URL = URL(fileURLWithPath: "/tmp/mock-clipboard-archive.txt")
 
@@ -295,6 +319,14 @@ final class MockClipboardArchive: ClipboardArchiveProviding, @unchecked Sendable
 
     func entries() -> [ClipboardArchive.Entry] { stored }
 
+    /// Simulates a new entry landing in the underlying archive without the
+    /// view model reloading — e.g. a background paste saved while the
+    /// History window is open. Used to reproduce the stale-index bug
+    /// `delete(matching:)`/`restore(matching:)` fix.
+    func prepend(_ entry: ClipboardArchive.Entry) {
+        stored.insert(entry, at: 0)
+    }
+
     @discardableResult
     func restore(at index: Int) -> Bool {
         restoreCallIndices.append(index)
@@ -302,10 +334,24 @@ final class MockClipboardArchive: ClipboardArchiveProviding, @unchecked Sendable
     }
 
     @discardableResult
+    func restore(matching entry: ClipboardArchive.Entry) -> Bool {
+        restoreMatchCalls.append(entry)
+        return stored.contains(entry)
+    }
+
+    @discardableResult
     func delete(at index: Int) -> Bool {
         deleteCallIndices.append(index)
         guard stored.indices.contains(index) else { return false }
         stored.remove(at: index)
+        return true
+    }
+
+    @discardableResult
+    func delete(matching entry: ClipboardArchive.Entry) -> Bool {
+        deleteMatchCalls.append(entry)
+        guard let idx = stored.firstIndex(of: entry) else { return false }
+        stored.remove(at: idx)
         return true
     }
 

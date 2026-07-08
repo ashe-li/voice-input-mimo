@@ -72,6 +72,14 @@ struct HistoryEntryViewItem: Identifiable, Equatable, Sendable {
 
     var id: String { "\(timestamp)|\(kind.rawValue)|\(index)" }
 
+    /// Rebuilds the underlying `ClipboardArchive.Entry` for identity-match
+    /// restore/delete — see `ClipboardArchive.delete(matching:)`. `index` is
+    /// deliberately excluded: it's a load-time position, not part of the
+    /// entry's identity.
+    var asArchiveEntry: ClipboardArchive.Entry {
+        ClipboardArchive.Entry(timestamp: timestamp, kind: kind, content: content, traceId: traceId)
+    }
+
     var preview: String {
         let oneLine = content
             .replacingOccurrences(of: "\n", with: " ")
@@ -101,7 +109,11 @@ protocol ClipboardArchiveProviding: AnyObject {
     /// Windowed read: only entries at or newer than `cutoff`. `nil` = full set.
     func entries(since cutoff: Date?) -> [ClipboardArchive.Entry]
     @discardableResult func restore(at index: Int) -> Bool
+    /// Identity-match restore — see `ClipboardArchive.restore(matching:)`.
+    @discardableResult func restore(matching entry: ClipboardArchive.Entry) -> Bool
     @discardableResult func delete(at index: Int) -> Bool
+    /// Identity-match delete — see `ClipboardArchive.delete(matching:)`.
+    @discardableResult func delete(matching entry: ClipboardArchive.Entry) -> Bool
     func clear()
     var archiveURL: URL { get }
 }
@@ -235,13 +247,13 @@ final class ClipboardArchiveViewModel {
     // MARK: - Mutations
 
     func restore(_ entry: HistoryEntryViewItem) -> Bool {
-        let ok = archive.restore(at: entry.index)
+        let ok = archive.restore(matching: entry.asArchiveEntry)
         if !ok { lastError = "Restore failed" }
         return ok
     }
 
     func delete(_ entry: HistoryEntryViewItem) {
-        _ = archive.delete(at: entry.index)
+        _ = archive.delete(matching: entry.asArchiveEntry)
         reload()
     }
 

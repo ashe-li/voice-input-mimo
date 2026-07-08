@@ -155,10 +155,25 @@ final class ClipboardArchive {
     func restore(at index: Int) -> Bool {
         let all = entries()
         guard all.indices.contains(index) else { return false }
+        return writeToPasteboard(all[index].content)
+    }
+
+    /// Identity-match variant: restores by entry equality (timestamp + kind +
+    /// content + traceId) instead of a positional index. A caller-held index
+    /// can go stale if the archive changes between when it was loaded and
+    /// when this is called (e.g. a new entry gets prepended ahead of it) —
+    /// see `delete(matching:)` for the same rationale.
+    @discardableResult
+    func restore(matching entry: Entry) -> Bool {
+        guard entries().contains(entry) else { return false }
+        return writeToPasteboard(entry.content)
+    }
+
+    private func writeToPasteboard(_ content: String) -> Bool {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         let item = NSPasteboardItem()
-        item.setString(all[index].content, forType: .string)
+        item.setString(content, forType: .string)
         item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         item.setString("", forType: NSPasteboard.PasteboardType("com.apple.is-sensitive"))
         return pasteboard.writeObjects([item])
@@ -171,6 +186,28 @@ final class ClipboardArchive {
     func delete(at index: Int) -> Bool {
         var all = entries()
         guard all.indices.contains(index) else { return false }
+        return removeAndPersist(index, from: &all)
+    }
+
+    /// Identity-match variant: re-parses the live archive and removes the
+    /// first entry equal to `entry` (timestamp + kind + content + traceId),
+    /// instead of trusting a positional index that may have gone stale if
+    /// the archive changed since the caller last loaded it — e.g. a new
+    /// save prepended ahead of a History window the user is looking at,
+    /// which would otherwise shift index 0 onto the wrong entry and delete
+    /// it instead of the one the user selected. Returns true if a match was
+    /// found and removed.
+    @discardableResult
+    func delete(matching entry: Entry) -> Bool {
+        var all = entries()
+        guard let idx = all.firstIndex(of: entry) else { return false }
+        return removeAndPersist(idx, from: &all)
+    }
+
+    /// Shared tail of `delete(at:)` / `delete(matching:)` once the index to
+    /// drop is resolved — same rationale as `writeToPasteboard` for the
+    /// `restore` pair above.
+    private func removeAndPersist(_ index: Int, from all: inout [Entry]) -> Bool {
         all.remove(at: index)
         write(all)
         return true

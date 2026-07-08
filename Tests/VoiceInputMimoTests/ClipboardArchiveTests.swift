@@ -172,4 +172,68 @@ final class ClipboardArchiveTests: XCTestCase {
         let entries = ClipboardArchive.parse(raw, since: iso("2026-05-13T00:00:00Z"))
         XCTAssertEqual(entries.map(\.content), ["weird", "recent"])
     }
+
+    // MARK: - delete(matching:) identity match (file-backed, P0-4)
+
+    /// Points a fresh `ClipboardArchive` instance at a throwaway temp file via
+    /// `VOICE_INPUT_MIMO_ARCHIVE_PATH` (read once at init), pre-seeded with
+    /// `raw`. Isolated from `ClipboardArchive.shared` and any other test.
+    private func makeFileBackedArchive(raw: String) throws -> (archive: ClipboardArchive, cleanup: () -> Void) {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipboard-archive-tests-\(UUID().uuidString).txt")
+        try raw.write(to: tempURL, atomically: true, encoding: .utf8)
+        setenv("VOICE_INPUT_MIMO_ARCHIVE_PATH", tempURL.path, 1)
+        let cleanup = {
+            unsetenv("VOICE_INPUT_MIMO_ARCHIVE_PATH")
+            try? FileManager.default.removeItem(at: tempURL)
+        }
+        return (ClipboardArchive(), cleanup)
+    }
+
+    /// Two entries can be fully identical on disk (same timestamp + kind +
+    /// content, e.g. a same-second double-save). `delete(matching:)` must
+    /// remove exactly one of them — not zero (no match found) and not both
+    /// (a naive `removeAll(where:)` implementation).
+    func testDeleteMatchingRemovesOnlyFirstOccurrenceOfDuplicateEntry() throws {
+        let raw = """
+        ─── 2026-05-14T10:00:00Z | clipboard ───
+        duplicate content
+
+        ─── 2026-05-14T10:00:00Z | clipboard ───
+        duplicate content
+
+        ─── 2026-05-13T09:00:00Z | clipboard ───
+        distinct content
+
+        """
+        let (archive, cleanup) = try makeFileBackedArchive(raw: raw)
+        defer { cleanup() }
+
+        XCTAssertEqual(archive.entries().count, 3)
+        let duplicate = ClipboardArchive.Entry(
+            timestamp: "2026-05-14T10:00:00Z", kind: .clipboard, content: "duplicate content"
+        )
+        XCTAssertTrue(archive.delete(matching: duplicate))
+
+        let remaining = archive.entries()
+        XCTAssertEqual(remaining.count, 2)
+        XCTAssertEqual(remaining.filter { $0.content == "duplicate content" }.count, 1)
+        XCTAssertTrue(remaining.contains { $0.content == "distinct content" })
+    }
+
+    func testDeleteMatchingReturnsFalseWhenNoEntryMatches() throws {
+        let raw = """
+        ─── 2026-05-14T10:00:00Z | clipboard ───
+        real content
+
+        """
+        let (archive, cleanup) = try makeFileBackedArchive(raw: raw)
+        defer { cleanup() }
+
+        let notPresent = ClipboardArchive.Entry(
+            timestamp: "2026-05-14T10:00:00Z", kind: .clipboard, content: "never saved"
+        )
+        XCTAssertFalse(archive.delete(matching: notPresent))
+        XCTAssertEqual(archive.entries().count, 1)
+    }
 }

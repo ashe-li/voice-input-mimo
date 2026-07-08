@@ -31,6 +31,7 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Dict, List, Optional
+from urllib.parse import urlparse
 
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -74,13 +75,58 @@ MAX_AUDIO_BYTES = int(os.environ.get("ENGINE_MAX_AUDIO_BYTES", str(50 * 1024 * 1
 # passwords, internal docs) — text becomes "[redacted N chars]" instead of plain.
 LOG_REDACT_TEXT = os.environ.get("ENGINE_LOG_REDACT_TEXT", "0").strip() == "1"
 
-# admin endpoints (/admin/memory, /admin/evict, /admin/qwen/*) have no auth.
-# uvicorn binds to whatever HOST is passed at startup. Warn loudly if not localhost.
+# admin endpoints (/admin/memory, /admin/evict, /admin/qwen/*) have no token
+# auth — only the Origin/Host guard below (admin_guard_middleware). uvicorn
+# binds to whatever HOST is passed at startup. Warn loudly if not localhost.
 _HOST_ENV = os.environ.get("HOST", "127.0.0.1").strip()
 if _HOST_ENV not in ("127.0.0.1", "localhost", "::1", ""):
     log.warning(
         f"engine HOST={_HOST_ENV} — admin endpoints unauth, exposed beyond localhost!"
     )
+
+# Hosts allowed to reach /admin/*. Same set for both Host and Origin checks —
+# a browser page reachable from anywhere on the internet must not be able to
+# evict the model or clear caches via a simple CORS request or DNS rebinding.
+ADMIN_GUARD_ALLOWED_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _hostname_from_host_header(host_header: str) -> str:
+    """Strip the port from a Host header value; unwraps bracketed IPv6."""
+    host_header = host_header.strip()
+    if host_header.startswith("["):
+        end = host_header.find("]")
+        return host_header[1:end].lower() if end != -1 else host_header.lower()
+    if ":" in host_header:
+        return host_header.rsplit(":", 1)[0].lower()
+    return host_header.lower()
+
+
+def _hostname_from_origin(origin_header: str) -> Optional[str]:
+    """Parse the hostname out of an Origin header URL, or None if unparsable."""
+    try:
+        return urlparse(origin_header).hostname
+    except ValueError:
+        return None
+
+
+def _admin_guard_reject_reason(
+    host_header: Optional[str], origin_header: Optional[str]
+) -> Optional[str]:
+    """Pure decision for the /admin/* guard: None means allow, else the 403 reason.
+
+    Host is checked unconditionally — DNS rebinding lets an attacker page send
+    Host: evil.com while the connection still resolves to 127.0.0.1. Origin is
+    only checked when present: native clients (VIM's Swift/URLSession host)
+    never send it, so its absence alone is not treated as suspicious.
+    """
+    host = _hostname_from_host_header(host_header) if host_header else None
+    if host not in ADMIN_GUARD_ALLOWED_HOSTS:
+        return f"Host header {host_header!r} not in allowlist"
+    if origin_header:
+        origin_host = _hostname_from_origin(origin_header)
+        if origin_host not in ADMIN_GUARD_ALLOWED_HOSTS:
+            return f"Origin header {origin_header!r} not in allowlist"
+    return None
 
 
 def _redact(text: str) -> str:
@@ -314,6 +360,20 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="voice-input-mimo ASR engine", version="0.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def admin_guard_middleware(request: Request, call_next):
+    """Reject cross-origin/rebound browser requests to /admin/* (CWE-352/346)."""
+    if not request.url.path.startswith("/admin"):
+        return await call_next(request)
+    reason = _admin_guard_reject_reason(
+        request.headers.get("host"), request.headers.get("origin")
+    )
+    if reason is not None:
+        log.warning(f"admin guard rejected {request.url.path}: {reason}")
+        return JSONResponse(status_code=403, content={"detail": "forbidden"})
+    return await call_next(request)
 
 
 @app.get("/v1/health")

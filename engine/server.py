@@ -107,7 +107,17 @@ QWEN_POLL_INTERVAL = float(os.environ.get("ENGINE_QWEN_POLL_INTERVAL_SECONDS", "
 
 def _load_mimo_asr():
     from mimo_mlx import load_asr
+    from mimo_mlx.asr import ASR_MODEL_PRESETS, DEFAULT_AUDIO_TOKENIZER_DIR
+    from engine.model_paths import local_model_dirs
+
     MODEL_ROOT.mkdir(parents=True, exist_ok=True)
+    local = local_model_dirs(
+        PRECISION, MODEL_ROOT, ASR_MODEL_PRESETS, DEFAULT_AUDIO_TOKENIZER_DIR.name
+    )
+    if local is not None:
+        asr_dir, tokenizer_dir = local
+        log.info("[asr] using local model dirs (no HF check): %s, %s", asr_dir, tokenizer_dir)
+        return load_asr(asr_dir, tokenizer_dir)
     return load_asr(precision=PRECISION, download=True, local_root=MODEL_ROOT)
 
 

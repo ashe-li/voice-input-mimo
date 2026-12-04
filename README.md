@@ -24,7 +24,7 @@
 | MiMo ASR sidecar（這個 repo 內附） | `http://127.0.0.1:8766` | gateway 的 ASR upstream；`make server-start` 或 app 第一次啟動會自動 spawn |
 | LLM backend（任意 OpenAI-compatible） | gateway 設定中指定 | 推薦 [Rapid-MLX](https://github.com/junkboy0315/rapid-mlx) on `:8082`；ollama / vLLM 也行 |
 
-第一次跑 ASR sidecar 會下載 ~4.5 GB 的 INT4 MLX model 到 `~/.cache/mimo-asr/`。之後每次 cold load 都直接讀本機的模型，不連 HF，所以網路斷了也不影響。要更新模型，就刪掉 `~/.cache/mimo-asr/` 底下對應的目錄，下次 cold load 會重新下載。LLM model 自己挑，建議 Qwen3-8B 或同等級以上。
+第一次跑 ASR sidecar 會下載 ~4.5 GB 的 INT4 MLX model 到 `~/.cache/mimo-asr/`。之後每次 cold load 只要本機模型完整（有 `config.json`，而且 `model.safetensors.index.json` 列出的權重檔都在），就直接讀本機，不連 HF，所以網路斷了也不影響；檔案不完整才會重新下載。要更新模型，就刪掉 `~/.cache/mimo-asr/` 底下對應的目錄，下次 cold load 會重新下載。LLM model 自己挑，建議 Qwen3-8B 或同等級以上。
 
 > **舊版資訊**：v1 預設直連 ASR sidecar `:8766` 和 LLM backend `:8082/v1`，跳過 gateway。v2+ 改走 gateway。要回到直連，覆寫 `defaults write com.shiun.VoiceInputMimo asrBaseURL "http://127.0.0.1:8766"` + `llmAPIBaseURL "http://127.0.0.1:8082/v1"`。
 

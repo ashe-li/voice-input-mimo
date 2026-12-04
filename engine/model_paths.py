@@ -10,6 +10,7 @@ already complete locally, load them directly and skip the network entirely.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -17,13 +18,30 @@ REQUIRED_CONFIG = "config.json"
 WEIGHT_GLOB = "*.safetensors"
 
 
+SHARD_INDEX = "model.safetensors.index.json"
+
+
+def _shards_complete(path: Path) -> bool:
+    """If a shard index exists, every shard it lists must be present."""
+    index = path / SHARD_INDEX
+    if not index.is_file():
+        return True
+    try:
+        weight_map = json.loads(index.read_text()).get("weight_map", {})
+    except (OSError, ValueError):
+        return False
+    return all((path / name).is_file() for name in set(weight_map.values()))
+
+
 def model_dir_ready(path: Path) -> bool:
-    """A model dir is usable when it has a config and at least one weight file."""
+    """A model dir is usable when it has a config and complete weight files."""
     if not path.is_dir():
         return False
     if not (path / REQUIRED_CONFIG).is_file():
         return False
-    return any(path.glob(WEIGHT_GLOB))
+    if not any(path.glob(WEIGHT_GLOB)):
+        return False
+    return _shards_complete(path)
 
 
 def local_model_dirs(

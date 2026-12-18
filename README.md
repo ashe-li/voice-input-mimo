@@ -198,6 +198,22 @@ ASR engine 是 OpenAI Whisper-compatible：
 
 `raw_text` 只在 post-process 改變內容時才出現（簡→繁 / IT 詞彙轉換）。post-process 用 OpenCC `s2twp` + [sysprog21/zhtw-mcp](https://github.com/sysprog21/zhtw-mcp) ruleset。
 
+zhtw-mcp ruleset 是給書面文字用的，直接套在語音上會改掉原話（例：類似→類別似、透過→藉由）。所以 `engine/zhtw_rules.py` 只取保守子集：
+
+- 只用 `cross_strait` 規則；文風類（ai_filler、translationese、political_coloring、confusable 等）不用。
+- 不用帶 `context_clues` 的語境規則，也不用單字規則。
+- 套用規則自帶的 `exceptions`（例：「工程師」不換）。
+- `DENYLIST` 排除在真實語音上實測會誤換的規則。
+- 單趟由左到右、最長匹配，換出來的字不會再被其他規則換。
+
+改規則或停用清單後跑測試：
+
+```bash
+uv run --no-project --python 3.12 --with pytest -- python -m pytest -q engine/tests
+```
+
+改完要重啟 engine 才會生效：在 VIM 設定的 ASR Server 頁重啟，或直接重開 VIM。engine 是延遲載入規則，重啟後第一次轉錄前 `/v1/health` 的 `zhtw_rules_loaded` 會是 0。
+
 ## 環境變數（ASR engine）
 
 | Var | 預設 | 說明 |

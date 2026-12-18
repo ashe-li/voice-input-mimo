@@ -19,12 +19,16 @@ import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Optional
 
 import mlx.core as mx
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import JSONResponse
+
+# Shared rule filter lives in the engine package (repo root is the parent dir).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from engine import zhtw_rules  # noqa: E402
 
 # Long-running ASR server: cap MLX Metal cache + flush after each request.
 # MLX defaults to unbounded cache (designed for batch workloads); without these
@@ -51,8 +55,7 @@ ZHTW_RULESET_PATH = Path(
 
 _asr = None
 _opencc = None
-_zhtw_table: Optional[Dict[str, str]] = None
-_zhtw_keys_sorted: Optional[list] = None
+_zhtw_table = None
 
 
 def _load_opencc():
@@ -70,51 +73,17 @@ def _load_opencc():
     return _opencc
 
 
-def _load_zhtw_table() -> Dict[str, str]:
-    """Lazy-load zhtw-mcp ruleset (sysprog21/zhtw-mcp)."""
-    global _zhtw_table, _zhtw_keys_sorted
-    if _zhtw_table is not None:
-        return _zhtw_table
-    if not ZHTW_RULESET_PATH.exists():
-        log.info("zhtw-mcp ruleset not found at %s — IT-vocabulary swap disabled", ZHTW_RULESET_PATH)
-        _zhtw_table = {}
-        _zhtw_keys_sorted = []
-        return _zhtw_table
-    try:
-        with open(ZHTW_RULESET_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-        table: Dict[str, str] = {}
-        for r in data.get("spelling_rules", []):
-            src = r.get("from")
-            targets = r.get("to") or []
-            if not src or not targets:
-                continue
-            target = targets[0] if isinstance(targets, list) else targets
-            if isinstance(target, dict):
-                target = target.get("text") or target.get("term") or ""
-            if isinstance(target, str) and target and target != src:
-                table[src] = target
-        _zhtw_table = table
-        # Sort longest-first so multi-char phrases match before substrings
-        _zhtw_keys_sorted = sorted(table.keys(), key=len, reverse=True)
-        log.info("zhtw-mcp ruleset loaded: %d rules", len(table))
-    except Exception as e:
-        log.warning("Failed to load zhtw-mcp ruleset (%s) — IT-vocabulary swap disabled", e)
-        _zhtw_table = {}
-        _zhtw_keys_sorted = []
+def _load_zhtw_table() -> zhtw_rules.RuleTable:
+    """Lazy-load the filtered zhtw-mcp ruleset (see engine/zhtw_rules.py)."""
+    global _zhtw_table
+    if _zhtw_table is None:
+        _zhtw_table = zhtw_rules.load_table(ZHTW_RULESET_PATH)
     return _zhtw_table
 
 
 def _zhtw_swap(text: str) -> str:
     """Apply zhtw-mcp IT-vocabulary substitutions on top of OpenCC output."""
-    table = _load_zhtw_table()
-    if not table or not _zhtw_keys_sorted:
-        return text
-    out = text
-    for src in _zhtw_keys_sorted:
-        if src in out:
-            out = out.replace(src, table[src])
-    return out
+    return zhtw_rules.swap(text, _load_zhtw_table())
 
 
 def _post_process(text: str, locale: str) -> str:

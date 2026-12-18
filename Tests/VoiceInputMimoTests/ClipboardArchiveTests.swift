@@ -172,4 +172,34 @@ final class ClipboardArchiveTests: XCTestCase {
         let entries = ClipboardArchive.parse(raw, since: iso("2026-05-13T00:00:00Z"))
         XCTAssertEqual(entries.map(\.content), ["weird", "recent"])
     }
+
+    func testHeaderBoundsStaysOnHeaderLine() {
+        let raw = "─── 2026-05-08T05:43:22Z ───\nfirst\n\n─── 2026-05-08T05:40:00Z · session ─── \nsecond\n"
+        let afterFirst = raw.range(of: "─── ")!.upperBound
+        let first = ClipboardArchive.headerBounds(in: raw, from: afterFirst)!
+        XCTAssertEqual(String(raw[afterFirst..<first.bodyEnd]), "2026-05-08T05:43:22Z")
+        XCTAssertTrue(raw[first.contentStart...].hasPrefix("first"))
+
+        let secondStart = raw.range(of: "\n─── ")!.upperBound
+        let second = ClipboardArchive.headerBounds(in: raw, from: secondStart)!
+        XCTAssertEqual(String(raw[secondStart..<second.bodyEnd]), "2026-05-08T05:40:00Z · session")
+        XCTAssertTrue(raw[second.contentStart...].hasPrefix("second"))
+    }
+
+    func testHeaderBoundsFallsBackForMalformedLine() {
+        let raw = "─── stamp without terminator\nbody ───\nrest"
+        let after = raw.range(of: "─── ")!.upperBound
+        let bounds = ClipboardArchive.headerBounds(in: raw, from: after)!
+        XCTAssertTrue(raw[bounds.contentStart...].hasPrefix("rest"))
+        XCTAssertNil(ClipboardArchive.headerBounds(in: "─── no end", from: "─── no end".range(of: "─── ")!.upperBound))
+    }
+
+    func testParseManyEntriesIsLinear() {
+        let body = (0..<3000).map { i in
+            "─── 2026-05-08T05:\(String(format: "%02d", i % 60)):00Z · session ─── \nentry \(i)\n\n"
+        }.joined()
+        let start = Date()
+        XCTAssertEqual(ClipboardArchive.parse(body).count, 3000)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 2.0)
+    }
 }

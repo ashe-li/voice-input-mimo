@@ -18,9 +18,10 @@ enum HistoryKindFilter: String, CaseIterable, Sendable {
 }
 
 /// Sidebar time bucket filter. Buckets are computed from each entry's
-/// ISO timestamp at filter time (not stored). `.recent` is the default and
-/// matches the loaded window; `.all` is the explicit "load everything,
-/// including cold" trigger.
+/// ISO timestamp at filter time (not stored). `.today` is the default so the
+/// History view opens with only today's rows rendered; `.recent` matches the
+/// loaded window; `.all` is the explicit "load everything, including cold"
+/// trigger.
 enum HistoryTimeBucket: String, CaseIterable, Sendable {
     case recent
     case today
@@ -134,10 +135,13 @@ final class ClipboardArchiveViewModel {
     private(set) var bucketCounts: [HistoryTimeBucket: Int] = [:]
 
     var kindFilter: HistoryKindFilter = .all { didSet { recomputeFiltered() } }
-    /// Defaults to `.recent` (the loaded window). Selecting `.all` while only a
-    /// window is loaded triggers a one-time cold load of the full archive, so
-    /// "All Time" never silently lies about showing everything.
-    var timeBucket: HistoryTimeBucket = .recent {
+    /// Defaults to `.today`: rendering the whole two-week window (hundreds of
+    /// rows) made opening History slow. The two-week window is still loaded so
+    /// sidebar counts stay accurate. Selecting `.all` while only a window is
+    /// loaded triggers a one-time cold load of the full archive, so "All Time"
+    /// never silently lies about showing everything.
+    nonisolated static let defaultTimeBucket: HistoryTimeBucket = .today
+    var timeBucket: HistoryTimeBucket = ClipboardArchiveViewModel.defaultTimeBucket {
         didSet {
             if timeBucket == .all && isWindowed {
                 loadAllColdEntries()

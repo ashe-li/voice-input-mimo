@@ -15,8 +15,26 @@ final class ClipboardArchiveViewModelTests: XCTestCase {
         XCTAssertTrue(vm.entries.isEmpty)
         XCTAssertTrue(vm.filteredEntries.isEmpty)
         XCTAssertEqual(vm.kindFilter, .all)
-        XCTAssertEqual(vm.timeBucket, .recent)
+        XCTAssertEqual(vm.timeBucket, .today)
         XCTAssertNil(vm.selectedEntryID)
+    }
+
+    func test_defaultBucket_today_showsOnlyToday_butCountsWholeWindow() {
+        let nowFixture = ISO8601DateFormatter().date(from: "2026-05-10T20:00:00Z")!
+        let archive = MockClipboardArchive(entries: [
+            entry("2026-05-10T08:00:00Z", .session, "today entry"),
+            entry("2026-05-09T12:00:00Z", .session, "yesterday entry"),
+            entry("2026-05-05T08:00:00Z", .clipboard, "this week entry")
+        ])
+        let vm = ClipboardArchiveViewModel(archive: archive)
+        vm.now = { nowFixture }
+        vm.calendar = utcCalendar()
+        vm.reload()
+
+        XCTAssertEqual(vm.filteredEntries.map(\.content), ["today entry"])
+        XCTAssertEqual(vm.selectedEntryID, vm.filteredEntries.first?.id)
+        XCTAssertEqual(vm.count(forBucket: .recent), 3)
+        XCTAssertEqual(vm.count(forBucket: .yesterday), 1)
     }
 
     func test_reload_populatesEntries_andSelectsFirst() {

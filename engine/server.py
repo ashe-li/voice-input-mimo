@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import functools
-import json
 import logging
 import os
 import sys
@@ -30,7 +29,7 @@ import tempfile
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Optional
 
 import soundfile as sf
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -40,6 +39,7 @@ from engine.adaptive_idle import AdaptiveIdleWindow
 from engine.asr_budget import GenerationStats, compute_max_new_tokens, transcribe_with_budget
 from engine.lifecycle import LazyModel
 from engine.logsetup import emit_request_jsonl, setup_logging
+from engine import zhtw_rules
 from engine.memory import MemoryTracker
 from engine.qwen_remote import RemoteQwenCacheManager
 
@@ -122,8 +122,7 @@ def _load_mimo_asr():
 
 
 _opencc = None
-_zhtw_table: Optional[Dict[str, str]] = None
-_zhtw_keys_sorted: Optional[List[str]] = None
+_zhtw_table: Optional[zhtw_rules.RuleTable] = None
 
 
 def _load_opencc():
@@ -139,48 +138,15 @@ def _load_opencc():
     return _opencc
 
 
-def _load_zhtw_table() -> Dict[str, str]:
-    global _zhtw_table, _zhtw_keys_sorted
-    if _zhtw_table is not None:
-        return _zhtw_table
-    if not ZHTW_RULESET_PATH.exists():
-        log.info(f"zhtw-mcp ruleset not found at {ZHTW_RULESET_PATH} — IT-vocabulary swap disabled")
-        _zhtw_table = {}
-        _zhtw_keys_sorted = []
-        return _zhtw_table
-    try:
-        with open(ZHTW_RULESET_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-        table: Dict[str, str] = {}
-        for r in data.get("spelling_rules", []):
-            src = r.get("from")
-            targets = r.get("to") or []
-            if not src or not targets:
-                continue
-            target = targets[0] if isinstance(targets, list) else targets
-            if isinstance(target, dict):
-                target = target.get("text") or target.get("term") or ""
-            if isinstance(target, str) and target and target != src:
-                table[src] = target
-        _zhtw_table = table
-        _zhtw_keys_sorted = sorted(table.keys(), key=len, reverse=True)
-        log.info(f"zhtw-mcp ruleset loaded: {len(table)} rules")
-    except Exception as e:
-        log.warning(f"Failed to load zhtw-mcp ruleset ({e}) — IT-vocabulary swap disabled")
-        _zhtw_table = {}
-        _zhtw_keys_sorted = []
+def _load_zhtw_table() -> zhtw_rules.RuleTable:
+    global _zhtw_table
+    if _zhtw_table is None:
+        _zhtw_table = zhtw_rules.load_table(ZHTW_RULESET_PATH)
     return _zhtw_table
 
 
 def _zhtw_swap(text: str) -> str:
-    table = _load_zhtw_table()
-    if not table or not _zhtw_keys_sorted:
-        return text
-    out = text
-    for src in _zhtw_keys_sorted:
-        if src in out:
-            out = out.replace(src, table[src])
-    return out
+    return zhtw_rules.swap(text, _load_zhtw_table())
 
 
 def _post_process(text: str, locale: str) -> str:

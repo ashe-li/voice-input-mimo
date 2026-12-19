@@ -189,15 +189,11 @@ final class LocalASRServer {
         }
 
         let config = Configuration.current()
-        if let err = config.validate() {
-            state = .failed(err.localizedDescription)
-            completion(.failure(LaunchError.configInvalid(err.localizedDescription)))
-            return
-        }
-
         state = .starting
 
         // Fast path: someone else (terminal, prior session) is already running it.
+        // Probe before validating spawn-only prerequisites (server dir, python),
+        // so a healthy external server is adopted even when those are absent.
         ASRClient.shared.health { [weak self] result in
             guard let self else { return }
             if case .success = result {
@@ -205,6 +201,11 @@ final class LocalASRServer {
                 NSLog("[LocalASRServer] Detected pre-existing server on :\(config.port) — adopting (won't terminate on stop).")
                 self.weStartedIt = false
                 completion(.success(()))
+                return
+            }
+            if let err = config.validate() {
+                self.state = .failed(err.localizedDescription)
+                completion(.failure(LaunchError.configInvalid(err.localizedDescription)))
                 return
             }
             self.spawn(config: config, completion: completion)

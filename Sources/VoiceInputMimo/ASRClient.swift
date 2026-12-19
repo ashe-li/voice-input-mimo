@@ -16,6 +16,12 @@ struct TranscribeResult {
 final class ASRClient {
     static let shared = ASRClient()
 
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
+
     var baseURL: String {
         get { UserDefaults.standard.string(forKey: "asrBaseURL") ?? "http://127.0.0.1:4000" }
         set { UserDefaults.standard.set(newValue, forKey: "asrBaseURL") }
@@ -42,8 +48,12 @@ final class ASRClient {
 
     private var currentTask: URLSessionDataTask?
 
+    /// `cancellable`: whether `cancel()` should target this request. User jobs are
+    /// cancellable; internal probes (warmup / smoke) pass `false` so they never take
+    /// over the single cancel handle from an in-flight user request.
     func transcribe(
         wavURL: URL,
+        cancellable: Bool = true,
         onArchived: ((URL) -> Void)? = nil,
         completion: @escaping (Result<TranscribeResult, Error>) -> Void
     ) {
@@ -97,7 +107,7 @@ final class ASRClient {
         body.append("--\(boundary)--\(crlf)".data(using: .utf8)!)
         request.httpBody = body
 
-        currentTask = URLSession.shared.dataTask(with: request) { data, response, error in
+        let task = session.dataTask(with: request) { data, response, error in
             // Cancelled mid-flight: the caller (RecordingJobQueue) has already
             // marked the originating job cancelled and intends to resume it
             // later. Skipping archive/remove/completion here means:
@@ -152,7 +162,8 @@ final class ASRClient {
                 completion(.success(TranscribeResult(text: cleaned, requestId: requestId)))
             }
         }
-        currentTask?.resume()
+        if cancellable { currentTask = task }
+        task.resume()
     }
 
     func cancel() {
@@ -238,7 +249,7 @@ final class ASRClient {
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
-        URLSession.shared.dataTask(with: req) { data, _, error in
+        session.dataTask(with: req) { data, _, error in
             if let error {
                 DispatchQueue.main.async { completion(.failure(error)) }; return
             }
@@ -272,7 +283,7 @@ final class ASRClient {
                 }
                 return false
             }()
-            self?.transcribe(wavURL: tempURL) { result in
+            self?.transcribe(wavURL: tempURL, cancellable: false) { result in
                 let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
                 try? FileManager.default.removeItem(at: tempURL)
                 switch result {

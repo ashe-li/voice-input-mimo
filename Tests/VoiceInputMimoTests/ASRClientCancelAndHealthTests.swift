@@ -148,4 +148,44 @@ final class ASRClientCancelAndHealthTests: XCTestCase {
         wait(for: [done], timeout: 1)
         XCTAssertTrue(FileManager.default.fileExists(atPath: userWav.path))
     }
+
+    // MARK: - decodeJSONObject requires 2xx
+
+    private func response(_ code: Int) -> HTTPURLResponse {
+        HTTPURLResponse(url: URL(string: "http://127.0.0.1:8766/v1/health")!,
+                        statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!
+    }
+
+    func test_decode_200JSON_isSuccess() {
+        let result = ASRClient.decodeJSONObject(
+            data: Data(#"{"status":"ok"}"#.utf8), response: response(200), error: nil)
+        guard case .success(let json) = result else { return XCTFail("expected success") }
+        XCTAssertEqual(json["status"] as? String, "ok")
+    }
+
+    func test_decode_500WithJSONBody_isFailure() {
+        let result = ASRClient.decodeJSONObject(
+            data: Data(#"{"detail":"model failed"}"#.utf8), response: response(500), error: nil)
+        guard case .failure(let error) = result else { return XCTFail("500 must not count as healthy") }
+        guard case ASRClient.ASRError.httpError(let code, let body)? = error as? ASRClient.ASRError else {
+            return XCTFail("expected httpError, got \(error)")
+        }
+        XCTAssertEqual(code, 500)
+        XCTAssertTrue(body.contains("model failed"))
+    }
+
+    func test_decode_200NonJSON_isInvalidResponse() {
+        let result = ASRClient.decodeJSONObject(
+            data: Data("not json".utf8), response: response(200), error: nil)
+        guard case .failure(let error) = result,
+              case ASRClient.ASRError.invalidResponse? = error as? ASRClient.ASRError
+        else { return XCTFail("expected invalidResponse") }
+    }
+
+    func test_decode_transportError_isPassedThrough() {
+        let underlying = URLError(.cannotConnectToHost)
+        let result = ASRClient.decodeJSONObject(data: nil, response: nil, error: underlying)
+        guard case .failure(let error) = result else { return XCTFail("expected failure") }
+        XCTAssertEqual((error as? URLError)?.code, .cannotConnectToHost)
+    }
 }

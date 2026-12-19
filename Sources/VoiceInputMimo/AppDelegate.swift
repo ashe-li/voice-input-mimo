@@ -178,16 +178,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         LocalASRServer.shared.onStateChange = { [weak self] _ in
             DispatchQueue.main.async { self?.refreshASRServerMenu() }
         }
-        LocalASRServer.shared.refresh { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshASRServerMenu() }
-        }
-
-        // Warm up the ASR pipeline on launch so the user's first recording
-        // doesn't hit the MLX cold-load tax (~1s). Sends a 1s silence WAV
-        // through gateway → MiMo sidecar. Delay 3s to let LocalASRServer
-        // either adopt the running sidecar or finish spawn before we hit it.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
-            self?.warmUpASR()
+        // Start (adopt-or-spawn) the ASR sidecar at launch instead of waiting for
+        // the first local recording: other gateway clients (e.g. the iPhone relay)
+        // need :8766 up right after VIM starts. Then warm up the pipeline so the
+        // user's first recording doesn't hit the MLX cold-load tax (~1s).
+        ensureSidecarReachable { [weak self] result in
+            DispatchQueue.main.async {
+                self?.refreshASRServerMenu()
+                switch result {
+                case .success:
+                    self?.warmUpASR()
+                case .failure(let err):
+                    NSLog("[AppDelegate] ASR sidecar launch start failed: %@", err.localizedDescription)
+                }
+            }
         }
 
         // Auto-sync fixtures at launch if a destination is remembered.

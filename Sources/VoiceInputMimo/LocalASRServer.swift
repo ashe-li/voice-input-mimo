@@ -166,6 +166,8 @@ final class LocalASRServer {
 
     private var process: Process?
     private var weStartedIt = false
+    /// Callers waiting on an in-flight `start`. Touched on the main queue only.
+    private var pendingStarts: [(Result<Void, Error>) -> Void] = []
     private var keepaliveTimer: Timer?
 
     static let startTimeout: TimeInterval = 30
@@ -187,17 +189,26 @@ final class LocalASRServer {
             completion(.success(()))
             return
         }
-
-        let config = Configuration.current()
-        if let err = config.validate() {
-            state = .failed(err.localizedDescription)
-            completion(.failure(LaunchError.configInvalid(err.localizedDescription)))
-            return
+        // A start is already in flight (e.g. launch start overlapping the first
+        // recording): wait for it instead of probing/spawning a second time,
+        // which could double-spawn or adopt our own child as "external".
+        pendingStarts.append(completion)
+        if case .starting = state { return }
+        let completion: (Result<Void, Error>) -> Void = { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let waiters = self.pendingStarts
+                self.pendingStarts = []
+                waiters.forEach { $0(result) }
+            }
         }
 
+        let config = Configuration.current()
         state = .starting
 
         // Fast path: someone else (terminal, prior session) is already running it.
+        // Probe before validating spawn-only prerequisites (server dir, python),
+        // so a healthy external server is adopted even when those are absent.
         ASRClient.shared.health { [weak self] result in
             guard let self else { return }
             if case .success = result {
@@ -205,6 +216,11 @@ final class LocalASRServer {
                 NSLog("[LocalASRServer] Detected pre-existing server on :\(config.port) — adopting (won't terminate on stop).")
                 self.weStartedIt = false
                 completion(.success(()))
+                return
+            }
+            if let err = config.validate() {
+                self.state = .failed(err.localizedDescription)
+                completion(.failure(LaunchError.configInvalid(err.localizedDescription)))
                 return
             }
             self.spawn(config: config, completion: completion)

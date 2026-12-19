@@ -166,6 +166,8 @@ final class LocalASRServer {
 
     private var process: Process?
     private var weStartedIt = false
+    /// Callers waiting on an in-flight `start`. Touched on the main queue only.
+    private var pendingStarts: [(Result<Void, Error>) -> Void] = []
     private var keepaliveTimer: Timer?
 
     static let startTimeout: TimeInterval = 30
@@ -186,6 +188,19 @@ final class LocalASRServer {
         if case .running = state {
             completion(.success(()))
             return
+        }
+        // A start is already in flight (e.g. launch start overlapping the first
+        // recording): wait for it instead of probing/spawning a second time,
+        // which could double-spawn or adopt our own child as "external".
+        pendingStarts.append(completion)
+        if case .starting = state { return }
+        let completion: (Result<Void, Error>) -> Void = { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let waiters = self.pendingStarts
+                self.pendingStarts = []
+                waiters.forEach { $0(result) }
+            }
         }
 
         let config = Configuration.current()

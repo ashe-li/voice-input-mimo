@@ -249,17 +249,34 @@ final class ASRClient {
         }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
-        session.dataTask(with: req) { data, _, error in
-            if let error {
-                DispatchQueue.main.async { completion(.failure(error)) }; return
-            }
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                DispatchQueue.main.async { completion(.failure(ASRError.invalidResponse)) }; return
-            }
-            DispatchQueue.main.async { completion(.success(json)) }
+        session.dataTask(with: req) { data, response, error in
+            let result = Self.decodeJSONObject(data: data, response: response, error: error)
+            DispatchQueue.main.async { completion(result) }
         }.resume()
+    }
+
+    /// Only a 2xx response whose body is a JSON object counts as success. A sidecar
+    /// answering e.g. 500 with a JSON error body must not look healthy, or
+    /// `LocalASRServer` would adopt a broken server instead of spawning one.
+    static func decodeJSONObject(
+        data: Data?,
+        response: URLResponse?,
+        error: Error?
+    ) -> Result<[String: Any], Error> {
+        if let error { return .failure(error) }
+        guard let http = response as? HTTPURLResponse else {
+            return .failure(ASRError.invalidResponse)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let body = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            return .failure(ASRError.httpError(http.statusCode, body))
+        }
+        guard let data,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return .failure(ASRError.invalidResponse)
+        }
+        return .success(json)
     }
 
     /// Smoke transcribe — POST a synthetic 1-second silence WAV, measure end-to-end

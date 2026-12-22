@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Top-level Settings UI — `NavigationSplitView` with a sidebar of 7 panes
-/// (5 active + 2 placeholders) and a per-pane detail view. Hosted via
+/// Top-level Settings UI — `NavigationSplitView` with a sidebar of 6 panes
+/// (4 active + 2 placeholders) and a per-pane detail view. Hosted via
 /// `NSHostingController` inside the AppKit `SettingsWindow` shell.
 ///
 /// Inject via `SettingsRootView().environment(viewModel)` on the hosting
@@ -20,7 +20,6 @@ struct SettingsRootView: View {
                 }
                 SidebarSection(title: "語音") {
                     sidebarRow(.speech)
-                    sidebarRow(.asrServer)
                 }
                 SidebarSection(title: "工作區") {
                     sidebarRow(.prompts)
@@ -53,7 +52,6 @@ struct SettingsRootView: View {
         case .general:   GeneralPane()
         case .shortcuts: ShortcutsPane()
         case .speech:    SpeechPane()
-        case .asrServer: ASRServerPane()
         case .prompts:     PromptsPane()
         case .glossary:    GlossaryPane()
         case .workflows:   WorkflowsPane()

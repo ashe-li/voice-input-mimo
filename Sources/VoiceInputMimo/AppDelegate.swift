@@ -32,8 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var refinedChineseOutputMenuItem: NSMenuItem!
     private var structureOutputMenuItem: NSMenuItem!
     private var contextAwareOutputMenuItem: NSMenuItem!
-    private var asrServerMenuItem: NSMenuItem!
-    private var asrServerStatusMenuItem: NSMenuItem!
+    private var asrStatusMenuItem: NSMenuItem!
     private var microphoneMenuItem: NSMenuItem!
     private var microphoneListenerToken: InputDeviceManager.ListenerToken?
     private lazy var settingsWindow = SettingsWindow()
@@ -174,39 +173,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             forName: .shortcutBindingDidChange, object: nil, queue: .main
         ) { [weak self] _ in self?.keyMonitor.invalidateShortcutCache() }
 
-        // Probe ASR server in the background to surface readiness in menu/log
-        LocalASRServer.shared.onStateChange = { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshASRServerMenu() }
-        }
-        // Start (adopt-or-spawn) the ASR sidecar at launch instead of waiting for
-        // the first local recording: other gateway clients (e.g. the iPhone relay)
-        // need :8766 up right after VIM starts. Then warm up the pipeline so the
-        // user's first recording doesn't hit the MLX cold-load tax (~1s).
-        ensureSidecarReachable { [weak self] result in
-            DispatchQueue.main.async {
-                self?.refreshASRServerMenu()
-                switch result {
-                case .success:
-                    self?.warmUpASR()
-                case .failure(let err):
-                    NSLog("[AppDelegate] ASR sidecar launch start failed: %@", err.localizedDescription)
-                }
-            }
-        }
-
         // Auto-sync fixtures at launch if a destination is remembered.
-        // Delayed 5s to stagger I/O after warmup and let UI settle.
+        // Delayed 5s to let UI settle.
         // No remembered destination → silently skip (user hasn't configured).
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
             self?.runFixtureExport(silent: true)
         }
     }
 
-    /// One-shot ASR warmup at launch. Fire-and-forget — smokeTranscribe
-    /// internally probes adminMemory then transcribes a 1s silence WAV via
-    /// gateway → MiMo, triggering the MLX cold-load if model evicted. Failure
-    /// silently NSLogs (sidecar/gateway may be down at launch — user gets the
-    /// real error on first manual recording).
+    /// Fire-and-forget ASR warmup: smokeTranscribe sends a 1s silence WAV through
+    /// the gateway, which starts the engine and loads the model if it is cold.
+    /// Failure only NSLogs — the recording itself will surface the real error.
     private func warmUpASR() {
         ASRClient.shared.smokeTranscribe { [weak self] result in
             switch result {
@@ -230,8 +207,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// so active-use recordings don't redundantly re-warm.
     private var lastASRActivityAt: Date?
 
-    /// The engine's first idle-eviction step is 180s; warming at 90s catches the
-    /// already-evicted case and pre-empts an imminent eviction.
+    /// Well under the gateway's idle windows (10 min for both models), so a
+    /// recording after a short pause skips the probe and one after a long pause
+    /// never meets a cold model unprepared.
     private static let prewarmIfIdleSeconds: Double = 90
 
     /// KB lazy-model mitigation #1: app-side prewarm at record-start. Fires the
@@ -341,8 +319,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             InputDeviceManager.stopObserving(token)
             microphoneListenerToken = nil
         }
-        if isPreviewMode { return }
-        LocalASRServer.shared.stop()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -727,31 +703,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(.separator())
 
-        // ASR Server submenu
-        let asrItem = NSMenuItem(title: "ASR Server", action: nil, keyEquivalent: "")
+        // ASR engine submenu — read-only: the gateway starts and stops the engine.
+        let asrItem = NSMenuItem(title: "ASR 引擎", action: nil, keyEquivalent: "")
         let asrSubmenu = NSMenu()
+        asrSubmenu.delegate = self
 
-        asrServerStatusMenuItem = NSMenuItem(title: "Status: …", action: nil, keyEquivalent: "")
-        asrServerStatusMenuItem.isEnabled = false
-        asrSubmenu.addItem(asrServerStatusMenuItem)
+        asrStatusMenuItem = NSMenuItem(title: "狀態：…", action: nil, keyEquivalent: "")
+        asrStatusMenuItem.isEnabled = false
+        asrSubmenu.addItem(asrStatusMenuItem)
 
         asrSubmenu.addItem(.separator())
-
-        asrServerMenuItem = NSMenuItem(
-            title: "Start Local ASR Server",
-            action: #selector(toggleASRServer),
-            keyEquivalent: ""
-        )
-        asrServerMenuItem.target = self
-        asrSubmenu.addItem(asrServerMenuItem)
 
         let showLogItem = NSMenuItem(title: "Show Log…", action: #selector(showASRLog), keyEquivalent: "")
         showLogItem.target = self
         asrSubmenu.addItem(showLogItem)
-
-        let revealScriptItem = NSMenuItem(title: "Reveal Script…", action: #selector(revealASRScript), keyEquivalent: "")
-        revealScriptItem.target = self
-        asrSubmenu.addItem(revealScriptItem)
 
         asrItem.submenu = asrSubmenu
         menu.addItem(asrItem)
@@ -1236,72 +1201,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    // MARK: - ASR server controls
+    // MARK: - ASR engine status
 
-    @objc private func toggleASRServer() {
-        let server = LocalASRServer.shared
-        switch server.state {
-        case .running:
-            server.stop()
-            refreshASRServerMenu()
-        case .starting:
-            // No-op; user double-clicked while spinning up.
-            break
-        case .stopped, .failed:
-            asrServerMenuItem.isEnabled = false
-            asrServerStatusMenuItem.title = "Status: starting…"
-            server.start { [weak self] result in
-                DispatchQueue.main.async {
-                    self?.refreshASRServerMenu()
-                    if case .failure(let error) = result {
-                        self?.showAlert(title: "ASR Server Failed to Start",
-                                        message: error.localizedDescription)
-                    }
-                }
-            }
-        }
-    }
-
+    /// The engine writes this file itself, whoever started it.
     @objc private func showASRLog() {
-        let url = LocalASRServer.shared.logURL
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: Data())
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/VoiceInputMimo/engine.log")
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            showAlert(title: "找不到 ASR log", message: url.path)
+            return
         }
         NSWorkspace.shared.open(url)
     }
 
-    @objc private func revealASRScript() {
-        let path = LocalASRServer.Configuration.current().serverDir
-        let url = URL(fileURLWithPath: path)
-        if FileManager.default.fileExists(atPath: path) {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-        } else {
-            showAlert(title: "Server Directory Not Found",
-                      message: "Expected at:\n\(path)\n\nAdjust via Settings… → ASR Server.")
-        }
-    }
-
-    private func refreshASRServerMenu() {
-        let state = LocalASRServer.shared.state
-        let port = LocalASRServer.Configuration.current().port
-        switch state {
-        case .running:
-            asrServerStatusMenuItem.title = "Status: running on :\(port)"
-            asrServerMenuItem.title = "Stop Local ASR Server"
-            asrServerMenuItem.isEnabled = true
-        case .starting:
-            asrServerStatusMenuItem.title = "Status: starting…"
-            asrServerMenuItem.title = "Starting…"
-            asrServerMenuItem.isEnabled = false
-        case .stopped:
-            asrServerStatusMenuItem.title = "Status: stopped"
-            asrServerMenuItem.title = "Start Local ASR Server"
-            asrServerMenuItem.isEnabled = true
-        case .failed(let msg):
-            let oneLine = msg.replacingOccurrences(of: "\n", with: " ")
-            asrServerStatusMenuItem.title = "Status: failed — \(oneLine.prefix(60))"
-            asrServerMenuItem.title = "Retry Start"
-            asrServerMenuItem.isEnabled = true
+    private func refreshASRStatusMenu() {
+        ASRClient.shared.health { [weak self] health in
+            guard case .success = health else {
+                self?.asrStatusMenuItem.title = ASREngineStatus.gatewayUnreachableMenuTitle
+                return
+            }
+            ASRClient.shared.engineStatus { status in
+                self?.asrStatusMenuItem.title = (try? status.get())?.menuTitle
+                    ?? ASREngineStatus.unavailableMenuTitle
+            }
         }
     }
 
@@ -1345,6 +1267,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// MARK: - NSMenuDelegate
+
+extension AppDelegate: NSMenuDelegate {
+    /// Only the ASR engine submenu has this delegate. Refreshing on open keeps the
+    /// status current without polling.
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshASRStatusMenu()
+    }
+}
+
 // MARK: - JobRunner
 
 /// AppDelegate adopts JobRunner so RecordingJobQueue can drive the ASR/LLM
@@ -1353,7 +1285,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// DispatchQueue.main.async before invoking completion handlers).
 extension AppDelegate: JobRunner {
     func runASR(_ job: RecordingJob, completion: @escaping (Result<String, Error>) -> Void) {
-        // Guard #1 — empty / near-empty capture. Don't POST: the engine 500s on a
+        // Empty / near-empty capture. Don't POST: the engine 500s on a
         // zero-length file. Treat as "No speech detected" and drop the orphan tmp
         // wav (transcribe would normally archive+remove it; an empty clip is not
         // worth keeping). Threshold logic lives in ASRAudioGuard (unit tested).
@@ -1363,42 +1295,9 @@ extension AppDelegate: JobRunner {
             completion(.failure(JobPipelineError.emptyTranscript))
             return
         }
-        // Guard #2 — make sure the ASR sidecar is actually up before transcribing.
-        // The sidecar being down / never-started (trace log: ~56 "could not
-        // connect" / 502) is the single biggest failure class. Auto-(re)start it
-        // here so the user no longer has to manually restart and re-record several
-        // times. The spawn (≤30 s, typically ~3 s) is masked by the modelLoading
-        // overlay the phase timer already shows.
-        ensureSidecarReachable { [weak self] result in
-            switch result {
-            case .success:
-                self?.transcribeJob(job, completion: completion)
-            case .failure(let startError):
-                // The sidecar couldn't be (re)started for a concrete reason — bad
-                // config (python/server.py missing), spawn failure, or health
-                // timeout. Surface THAT instead of letting transcribeJob fail with
-                // a generic gateway error that hides the real cause. Stop the phase
-                // timer first so handleJobFailure's .error overlay isn't stomped by
-                // the next modelLoading tick.
-                self?.stopPhaseTimer()
-                NSLog("[AppDelegate] ASR sidecar start failed (job=%@): %@",
-                      job.id.uuidString, startError.localizedDescription)
-                completion(.failure(JobPipelineError.sidecarStartFailed(startError.localizedDescription)))
-            }
-        }
-    }
-
-    /// Ensure the local ASR sidecar is running, then report the outcome. Happy
-    /// path (already `.running`) reports success straight away with no probe.
-    /// Otherwise we adopt-or-spawn via LocalASRServer and propagate its result so
-    /// the caller can surface a concrete startup failure rather than a later
-    /// generic connection error.
-    private func ensureSidecarReachable(_ completion: @escaping (Result<Void, Error>) -> Void) {
-        if case .running = LocalASRServer.shared.state {
-            completion(.success(()))
-            return
-        }
-        LocalASRServer.shared.start(completion: completion)
+        // No engine check here: a cold engine is normal, and the gateway starts it
+        // while this request waits (the phase timer already shows modelLoading).
+        transcribeJob(job, completion: completion)
     }
 
     private func transcribeJob(_ job: RecordingJob, completion: @escaping (Result<String, Error>) -> Void) {
@@ -1589,20 +1488,15 @@ private enum JobPipelineError: LocalizedError {
     /// Couldn't reach the gateway at all (:4000 down) — not something the app can
     /// auto-start, so point the user at the backend.
     case backendUnreachable
-    /// Gateway up but the ASR sidecar isn't serving yet (502/503/504); the app
-    /// has already tried to (re)start it, so a retry usually succeeds.
+    /// Gateway up but the engine couldn't serve in time. The gateway starts it on
+    /// demand, so a retry usually succeeds.
     case backendNotReady
-    /// The app tried to auto-(re)start the sidecar and that failed outright
-    /// (bad config / spawn / health timeout). Carries the concrete cause so the
-    /// user sees what to fix rather than a generic connection error.
-    case sidecarStartFailed(String)
 
     var userMessage: String {
         switch self {
         case .emptyTranscript: return "No speech detected"
         case .backendUnreachable: return "ASR 服務未啟動（gateway :4000 連不上），請先啟動 local-llm-backend"
-        case .backendNotReady: return "ASR 引擎重啟中，請稍候再按一次"
-        case .sidecarStartFailed(let detail): return "ASR 引擎啟動失敗：\(detail)"
+        case .backendNotReady: return "ASR 引擎尚未就緒，請稍候再按一次"
         }
     }
 

@@ -1,6 +1,6 @@
 # VIM × local-llm-backend Gateway E2E
 
-VIM 端跟 `local-llm-backend` gateway 串接的 E2E 整合說明。包含 fixture export 流程、`asrBaseURL` 切換、cross-repo smoke test 執行方式。
+VIM 端跟 `local-llm-backend` gateway 串接的 E2E 整合說明。包含 fixture export 流程、`asrBaseURL` 設定、cross-repo smoke test 執行方式。
 
 ## Architecture
 
@@ -26,19 +26,15 @@ VIM 端跟 `local-llm-backend` gateway 串接的 E2E 整合說明。包含 fixtu
 |------|-------|
 | VIM build | `cd ~/Documents/voice-input-mimo && swift build` |
 | Gateway running | `curl -s http://127.0.0.1:4000/health` returns 200 |
-| MiMo sidecar | `curl -s http://127.0.0.1:8766/v1/health` returns 200 |
+| MiMo engine | 不必先起，gateway 會在第一次轉錄時啟動。狀態看 `curl -s http://127.0.0.1:4000/v1/admin/asr/status`，`cold` 是正常的閒置態 |
 | `asrBaseURL` configured | see § Endpoint Configuration |
 
 ## Endpoint Configuration
 
-VIM 預設 `asrBaseURL` 指向 MiMo sidecar `:8766`。要切到 gateway `:4000` 時：
+VIM 只連 gateway，`asrBaseURL` 預設就是 `:4000`；引擎的啟動與結束都由 gateway 負責，不支援直連。以前改過設定的話，改回來：
 
 ```bash
-# 切到 gateway（驗 E2E 用）
 defaults write com.shiun.VoiceInputMimo asrBaseURL "http://127.0.0.1:4000"
-
-# 切回 sidecar 直接連（VIM 原本配置）
-defaults write com.shiun.VoiceInputMimo asrBaseURL "http://127.0.0.1:8766"
 ```
 
 > ⚠️ **Domain mismatch trap**：`defaults` CLI 用 plist filename 當 domain，但 binary 讀的是 `CFBundleIdentifier` (`com.shiun.VoiceInputMimo`)。**永遠寫 bundle id**，不要寫 `VoiceInputMimo`，否則 binary 讀不到改動。見 `wiki/patterns/macos-userdefaults-domain-bundle-id-mismatch.md`。
@@ -108,7 +104,7 @@ Artifacts → `harness/runs/<ISO-ts>/{e2e.json,e2e-scorecard.md}`。
 | 問題 | 解法 |
 |------|------|
 | `defaults write` 沒生效 | 寫到 `VoiceInputMimo` 而非 `com.shiun.VoiceInputMimo`（孤兒 plist） |
-| Gateway 502 on long.wav | MiMo cold start + 18s wall > gateway timeout — warm up sidecar 後 retry |
+| Gateway 502 on long.wav | 冷啟與轉錄合計超過 gateway 該 mode 的時限（quick 60 秒、batch 180 秒）— 引擎暖了之後 retry |
 | Gateway 401 on mode=default | mode→provider 路由把 default 送到 `asr-vllm`（:8767）未正確 auth — 改 mode=quick 走 MiMo |
 | swift test XCTSkip 所有 test | gateway down 或 `GATEWAY_E2E_URL` 環境變數沒設 |
 

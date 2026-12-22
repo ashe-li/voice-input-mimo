@@ -21,33 +21,99 @@ final class ModelMemoryMonitorTests: XCTestCase {
         XCTAssertTrue(row.detail.contains("mlx active 2.00 GB"))
     }
 
-    func testParseEngineManagedTextModelReadsOnlyEngineReportedCache() {
-        let row = ModelMemoryParser.parseEngineManagedTextModel([
-            "qwen": [
-                "enabled": true,
-                "reachable": true,
-                "base_url": "http://127.0.0.1:8000",
-                "last_observed": [
-                    "cache_mb": 1420.0,
-                    "total_requests": 9,
-                ],
-            ],
-        ])
-
-        XCTAssertEqual(row?.name, "Text model cache")
-        XCTAssertEqual(row?.state, "reachable")
-        XCTAssertEqual(row?.primaryMB, 1420.0)
-        XCTAssertTrue(row?.detail.contains("http://127.0.0.1:8000") == true)
+    func testColdEngineIsNotLoadedRatherThanUnreachable() {
+        let row = ModelMemoryParser.parseASRStatus(
+            ASREngineStatus(json: ["state": "cold", "ownership": "none", "engine": NSNull()]))
+        XCTAssertEqual(row.name, "Speech model")
+        XCTAssertEqual(row.state, "未載入")
+        XCTAssertNil(row.primaryMB)
     }
 
-    func testStatusURLNormalizesV1BaseURL() {
+    func testReadyEngineUsesItsMemoryReport() {
+        let row = ModelMemoryParser.parseASRStatus(ASREngineStatus(json: [
+            "state": "ready",
+            "engine": ["memory": ["phys_mb": 5836.0], "asr": ["loaded": true]],
+        ]))
+        XCTAssertEqual(row.state, "loaded")
+        XCTAssertEqual(row.primaryMB, 5836.0)
+    }
+
+    func testStartingEngineAndMissingReportHaveTheirOwnStates() {
+        func state(_ value: String) -> String {
+            ModelMemoryParser.parseASRStatus(ASREngineStatus(json: ["state": value])).state
+        }
+        XCTAssertEqual(state("starting"), "載入中")
+        XCTAssertEqual(state("stopping"), "未載入")
+        XCTAssertEqual(state("ready"), "status unavailable")
+    }
+
+    // MARK: - Text model, from the gateway's /health
+
+    private func textRow(_ llm: [String: Any]?) -> ModelMemoryRow {
+        var health: [String: Any] = ["gateway": "ok"]
+        if let llm { health["llm"] = llm }
+        return ModelMemoryParser.parseTextModel(health: health, fallbackDetail: "http://gateway")
+    }
+
+    func testTextModelShowsNameAndStateWithoutMemory() {
+        let row = textRow([
+            "model": "qwen3-8b-mlx", "state": "ready", "ownership": "spawned",
+            "phase": "idle", "inflight": 0, "pending": NSNull(),
+        ])
+        XCTAssertEqual(row, ModelMemoryRow(
+            name: "Text model", state: "loaded", primaryMB: nil, detail: "qwen3-8b-mlx"))
+    }
+
+    func testTextModelStates() {
+        XCTAssertEqual(textRow(["model": "m", "state": "cold"]).state, "未載入")
+        XCTAssertEqual(textRow(["model": "m", "state": "stopping"]).state, "未載入")
+        XCTAssertEqual(textRow(["model": "m", "state": "starting"]).state, "載入中")
+        XCTAssertEqual(textRow(["model": "m", "state": "new"]).state, "status unavailable")
+    }
+
+    func testTextModelDetailShowsSwitchAndLoad() {
+        let row = textRow([
+            "model": "a", "state": "starting", "phase": "switching", "inflight": 2, "pending": "b",
+        ])
+        XCTAssertEqual(row.detail, "a · 切換模型中 · 等待切換到 b · 處理中 2")
+    }
+
+    func testTextModelWithoutLLMBlockIsUnavailable() {
+        let expected = ModelMemoryRow(
+            name: "Text model", state: "status unavailable", primaryMB: nil, detail: "http://gateway")
+        XCTAssertEqual(textRow(nil), expected)
         XCTAssertEqual(
-            ModelMemoryMonitor.statusURL(from: "http://localhost:1234/v1")?.absoluteString,
-            "http://localhost:1234/v1/status"
-        )
-        XCTAssertEqual(
-            ModelMemoryMonitor.statusURL(from: "http://localhost:1234")?.absoluteString,
-            "http://localhost:1234/v1/status"
-        )
+            ModelMemoryParser.parseTextModel(health: nil, fallbackDetail: "http://gateway"), expected)
+    }
+
+    // MARK: - refresh
+
+    /// One body answers both GETs: the engine status and `/health`.
+    private func refreshRows(llmEnabled: Bool) -> [ModelMemoryRow] {
+        HeldStubURLProtocol.reset(engineStatus:
+            #"{"state":"cold","engine":null,"gateway":"ok","llm":{"model":"qwen","state":"cold"}}"#)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HeldStubURLProtocol.self]
+        let monitor = ModelMemoryMonitor(
+            client: ASRClient(session: URLSession(configuration: config)),
+            isLLMEnabled: { llmEnabled })
+        let done = expectation(description: "rows")
+        var rows: [ModelMemoryRow] = []
+        monitor.refresh { rows = $0; done.fulfill() }
+        wait(for: [done], timeout: 2)
+        return rows
+    }
+
+    func testRefreshReadsBothModelsFromTheGatewayOnly() {
+        let rows = refreshRows(llmEnabled: true)
+        XCTAssertEqual(rows.map(\.name), ["Speech model", "Text model"])
+        XCTAssertEqual(rows.map(\.state), ["未載入", "未載入"])
+        let base = ASRClient.shared.baseURL
+        XCTAssertEqual(HeldStubURLProtocol.requestedURLs,
+                       ["\(base)/v1/admin/asr/status", "\(base)/health"])
+    }
+
+    func testRefreshSkipsTextModelWhenRefineIsOff() {
+        XCTAssertEqual(refreshRows(llmEnabled: false).map(\.name), ["Speech model"])
     }
 }

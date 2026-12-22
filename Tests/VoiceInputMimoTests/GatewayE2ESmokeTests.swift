@@ -8,7 +8,9 @@ import XCTest
 /// 1. Gateway running at GATEWAY_E2E_URL (default http://127.0.0.1:4000)
 /// 2. Fixture short.wav at FIXTURE_DIR/audio/short.wav (default
 ///    ~/Documents/local-llm-backend/harness/fixtures/audio/short.wav)
-/// 3. At least one ASR backend healthy (probed via /health)
+/// 3. At least one backend already warm (probed via /health). A cold engine is a
+///    normal state, but waking gigabytes of models is not what a default
+///    `swift test` should do, so these tests skip instead of triggering a start.
 ///
 /// To run explicitly:
 ///   cd ~/Documents/voice-input-mimo
@@ -61,7 +63,8 @@ final class GatewayE2ESmokeTests: XCTestCase {
             modelField: "mimo",
             modeField: "quick"
         )
-        req.timeoutInterval = 10
+        // The LLM may be the warm one, leaving the ASR engine to cold-start here.
+        req.timeoutInterval = ASRClient.minRequestTimeout
 
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? -1
@@ -106,7 +109,7 @@ final class GatewayE2ESmokeTests: XCTestCase {
                 ($0["status"] as? String) == "ok"
             }.count ?? 0
             guard okCount > 0 else {
-                throw XCTSkip("no backend reports ok — start MiMo/Rapid-MLX before E2E tests")
+                throw XCTSkip("no backend is warm — run one transcription or refine first, the gateway starts engines on demand")
             }
         } catch let skip as XCTSkip {
             throw skip

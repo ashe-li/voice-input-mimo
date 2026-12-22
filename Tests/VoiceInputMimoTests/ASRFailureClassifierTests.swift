@@ -96,7 +96,7 @@ final class ASRFailureClassifierTests: XCTestCase {
     }
 
     func test_http502_mapsToBackendNotReady() {
-        let err = ASRClient.ASRError.httpError(502, #"{"error":{"message":"Fetch failed for http://127.0.0.1:8766"}}"#)
+        let err = ASRClient.ASRError.httpError(502, #"{"error":{"message":"Fetch failed for upstream"}}"#)
         XCTAssertEqual(ASRFailureClassifier.classify(err), .backendNotReady)
     }
 
@@ -119,9 +119,10 @@ final class ASRFailureClassifierTests: XCTestCase {
         XCTAssertEqual(ASRFailureClassifier.classify(err), .backendUnreachable)
     }
 
-    func test_timedOut_mapsToBackendUnreachable() {
+    func test_timedOut_mapsToBackendNotReady() {
+        // The gateway accepted the request; telling the user it is down would be wrong.
         let err = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
-        XCTAssertEqual(ASRFailureClassifier.classify(err), .backendUnreachable)
+        XCTAssertEqual(ASRFailureClassifier.classify(err), .backendNotReady)
     }
 
     func test_otherURLError_passesThrough() {

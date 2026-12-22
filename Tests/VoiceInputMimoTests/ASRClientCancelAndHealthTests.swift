@@ -1,18 +1,27 @@
 import XCTest
 @testable import VoiceInputMimo
 
-/// Stub transport. `/admin/memory` answers immediately; transcription requests
+/// Stub transport. GETs (health, engine status) answer immediately; transcription requests
 /// are held until `releaseHeld()`, so a test can line up "user request in flight
 /// + warmup in flight" deterministically. Nothing reaches the network.
 final class HeldStubURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var held: [HeldStubURLProtocol] = []
     private static var transcriptionCount = 0
+    private static var statusBody = ""
+    private static var urls: [String] = []
 
-    static func reset() {
+    static func reset(engineStatus: String) {
         lock.lock(); defer { lock.unlock() }
         held = []
         transcriptionCount = 0
+        statusBody = engineStatus
+        urls = []
+    }
+
+    static var requestedURLs: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return urls
     }
 
     static var transcriptions: Int {
@@ -34,8 +43,12 @@ final class HeldStubURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        if request.url?.path.hasSuffix("/admin/memory") == true {
-            respond(#"{"asr":{"loaded":true}}"#)
+        Self.lock.lock()
+        Self.urls.append(request.url?.absoluteString ?? "")
+        let status = Self.statusBody
+        Self.lock.unlock()
+        if request.httpMethod == "GET" {
+            respond(status)
             return
         }
         Self.lock.lock()
@@ -86,8 +99,10 @@ final class ASRClientCancelAndHealthTests: XCTestCase {
         super.tearDown()
     }
 
-    private func stubClient() -> ASRClient {
-        HeldStubURLProtocol.reset()
+    private static let warmStatus = #"{"state":"ready","ownership":"spawned","engine":{"asr":{"loaded":true}}}"#
+
+    private func stubClient(engineStatus: String = warmStatus) -> ASRClient {
+        HeldStubURLProtocol.reset(engineStatus: engineStatus)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HeldStubURLProtocol.self]
         return ASRClient(session: URLSession(configuration: config))
@@ -149,10 +164,55 @@ final class ASRClientCancelAndHealthTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: userWav.path))
     }
 
+    // MARK: - Everything goes through the gateway
+
+    func test_healthAndEngineStatus_onlyTalkToTheGateway() {
+        let client = stubClient()
+        let done = expectation(description: "both answered")
+        done.expectedFulfillmentCount = 2
+        client.health { _ in done.fulfill() }
+        client.engineStatus { result in
+            XCTAssertEqual((try? result.get())?.state, .ready)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(
+            Set(HeldStubURLProtocol.requestedURLs),
+            ["\(client.baseURL)/health", "\(client.baseURL)/v1/admin/asr/status"]
+        )
+    }
+
+    // MARK: - smokeTranscribe reports cold / warm from the engine status
+
+    private func smokeWasCold(engineStatus: String) -> Bool? {
+        let client = stubClient(engineStatus: engineStatus)
+        let done = expectation(description: "smoke completes")
+        var wasCold: Bool?
+        client.smokeTranscribe { result in
+            wasCold = (try? result.get())?.wasCold
+            done.fulfill()
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while HeldStubURLProtocol.transcriptions < 1, Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        HeldStubURLProtocol.releaseHeld()
+        wait(for: [done], timeout: 2)
+        return wasCold
+    }
+
+    func test_smoke_coldEngine_stillTranscribes_andReportsCold() {
+        XCTAssertEqual(smokeWasCold(engineStatus: #"{"state":"cold","ownership":"none","engine":null}"#), true)
+    }
+
+    func test_smoke_readyEngine_reportsWarm() {
+        XCTAssertEqual(smokeWasCold(engineStatus: Self.warmStatus), false)
+    }
+
     // MARK: - decodeJSONObject requires 2xx
 
     private func response(_ code: Int) -> HTTPURLResponse {
-        HTTPURLResponse(url: URL(string: "http://127.0.0.1:8766/v1/health")!,
+        HTTPURLResponse(url: URL(string: "http://127.0.0.1:4000/health")!,
                         statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)!
     }
 

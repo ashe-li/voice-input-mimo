@@ -66,8 +66,9 @@ enum ASRFailureKind: Equatable {
     case emptyTranscript
     /// Couldn't reach the gateway at all (:4000 down). Not auto-startable.
     case backendUnreachable
-    /// Gateway up but the ASR sidecar returned 502/503/504 — we just tried to
-    /// (re)start it, so a retry usually succeeds.
+    /// Gateway up but the engine couldn't serve in time: 502/503/504, or no answer
+    /// before our own timeout. The gateway starts it on demand, so a retry usually
+    /// succeeds.
     case backendNotReady
     /// Anything else — show the raw error unchanged.
     case passthrough
@@ -89,9 +90,12 @@ enum ASRFailureClassifier {
         if ns.domain == NSURLErrorDomain {
             switch ns.code {
             case NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost,
-                 NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet,
-                 NSURLErrorTimedOut:
+                 NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet:
                 return .backendUnreachable
+            case NSURLErrorTimedOut:
+                // A dead gateway refuses the connection at once; a timeout means it
+                // accepted the request and the engine was too slow.
+                return .backendNotReady
             default:
                 return .passthrough
             }

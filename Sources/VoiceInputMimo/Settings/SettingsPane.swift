@@ -1,13 +1,12 @@
 import Foundation
 
-/// Sidebar entries for the SwiftUI Settings window. Phase 3 ships 5 active
-/// panes (general, shortcuts, speech, asrServer, about) and 2 placeholders
+/// Sidebar entries for the SwiftUI Settings window. Phase 3 ships 4 active
+/// panes (general, shortcuts, speech, about) and 2 placeholders
 /// (prompts → Phase 4, history → Phase 5).
 enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
     case general
     case shortcuts
     case speech
-    case asrServer
     case prompts
     case glossary
     case workflows
@@ -22,7 +21,6 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .general: return "一般"
         case .shortcuts: return "快捷鍵"
         case .speech: return "語音辨識"
-        case .asrServer: return "ASR 伺服器"
         case .prompts: return "Prompts"
         case .glossary: return "Glossary"
         case .workflows: return "工作流程"
@@ -37,7 +35,6 @@ enum SettingsPane: String, CaseIterable, Identifiable, Hashable {
         case .general: return "gearshape"
         case .shortcuts: return "command"
         case .speech: return "waveform"
-        case .asrServer: return "server.rack"
         case .prompts: return "text.append"
         case .glossary: return "character.book.closed"
         case .workflows: return "arrow.triangle.branch"

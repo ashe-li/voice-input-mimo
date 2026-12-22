@@ -9,10 +9,8 @@ struct TranscribeResult {
 
 /// HTTP client for the local-llm-backend gateway (OpenAI-compatible /v1/audio/transcriptions).
 ///
-/// `baseURL` points at the gateway (default `:4000`); `sidecarBaseURL` points at the
-/// underlying MiMo sidecar (default `:8766`). User-facing transcribe goes through gateway;
-/// sidecar-specific probes (`/v1/health`, `/admin/memory`) bypass gateway because the
-/// gateway does not proxy admin endpoints.
+/// Everything goes through `baseURL`, the gateway (default `:4000`). The gateway owns
+/// the MiMo engine: it starts it for the first transcription and stops it when idle.
 final class ASRClient {
     static let shared = ASRClient()
 
@@ -25,13 +23,6 @@ final class ASRClient {
     var baseURL: String {
         get { UserDefaults.standard.string(forKey: "asrBaseURL") ?? "http://127.0.0.1:4000" }
         set { UserDefaults.standard.set(newValue, forKey: "asrBaseURL") }
-    }
-
-    /// Direct URL to the MiMo sidecar (NOT through gateway). Used by health probes
-    /// and admin/memory inspection that the gateway does not proxy.
-    var sidecarBaseURL: String {
-        let port = (UserDefaults.standard.object(forKey: "asrServerPort") as? Int) ?? 8766
-        return "http://127.0.0.1:\(port)"
     }
 
     /// "auto" | "zh" | "en"
@@ -180,8 +171,11 @@ final class ASRClient {
     /// Canonical RIFF/WAVE header size, excluded from the duration estimate.
     static let wavHeaderBytes = 44
 
-    /// Floor = the previous fixed timeout; short clips keep today's behavior.
-    static let minRequestTimeout: TimeInterval = 60
+    /// Must outlast the gateway's own `quick` budget (60 s), which covers starting
+    /// a cold engine plus the transcription: giving up first would hide the
+    /// gateway's answer behind a client-side timeout. The extra 15 s is headroom
+    /// for the upload and for queueing behind the record-start prewarm.
+    static let minRequestTimeout: TimeInterval = 75
 
     /// Client seconds allowed per second of audio. The engine now scales its
     /// decode cap with duration (~6 steps/s), so a long clip legitimately runs
@@ -210,7 +204,7 @@ final class ASRClient {
     }
 
     /// Audio longer than this goes to the gateway as `batch` (180 s server-side
-    /// budget) instead of `quick` (60 s). Both modes route to the MiMo sidecar,
+    /// budget) instead of `quick` (60 s). Both modes route to the MiMo engine,
     /// so the model is unchanged. Under GPU contention a long clip measured
     /// ~0.54 s of processing per audio second (134 s clip took 73 s), so 90 s
     /// would already sit near the 60 s quick budget; 60 s keeps the margin and
@@ -224,21 +218,19 @@ final class ASRClient {
         estimatedAudioSeconds(audioBytes: audioBytes) > batchModeThresholdSeconds ? "batch" : "quick"
     }
 
-    /// GET sidecar `/v1/health` directly (NOT through gateway). Used by LocalASRServer
-    /// supervisor and menu status — these care about the MiMo sidecar itself, not the
-    /// gateway routing layer.
+    /// Is the gateway itself up? Says nothing about the engine, which is allowed to be cold.
     func health(completion: @escaping (Result<[String: Any], Error>) -> Void) {
-        getJSON(baseURL: sidecarBaseURL, path: "/v1/health", completion: completion)
+        getJSON(path: "/health", completion: completion)
     }
 
-    /// GET sidecar `/admin/memory` directly (NOT through gateway, gateway does not proxy admin).
-    /// Returns asr.idle.level / current_window / time_since_use_s for ModelMemoryMonitor UI.
-    func adminMemory(completion: @escaping (Result<[String: Any], Error>) -> Void) {
-        getJSON(baseURL: sidecarBaseURL, path: "/admin/memory", timeout: 8, completion: completion)
+    /// What the gateway knows about the MiMo engine. Never wakes it.
+    func engineStatus(completion: @escaping (Result<ASREngineStatus, Error>) -> Void) {
+        getJSON(path: "/v1/admin/asr/status", timeout: 8) { result in
+            completion(result.map(ASREngineStatus.init(json:)))
+        }
     }
 
     private func getJSON(
-        baseURL: String,
         path: String,
         timeout: TimeInterval = 2,
         completion: @escaping (Result<[String: Any], Error>) -> Void
@@ -255,9 +247,8 @@ final class ASRClient {
         }.resume()
     }
 
-    /// Only a 2xx response whose body is a JSON object counts as success. A sidecar
-    /// answering e.g. 500 with a JSON error body must not look healthy, or
-    /// `LocalASRServer` would adopt a broken server instead of spawning one.
+    /// Only a 2xx response whose body is a JSON object counts as success: a server
+    /// answering e.g. 500 with a JSON error body must not look healthy.
     static func decodeJSONObject(
         data: Data?,
         response: URLResponse?,
@@ -292,14 +283,9 @@ final class ASRClient {
             completion(.failure(error)); return
         }
         let startedAt = Date()
-        // Need to know cold/warm BEFORE transcribe — read /admin/memory first.
-        adminMemory { [weak self] memResult in
-            let preLoaded: Bool = {
-                if case .success(let mem) = memResult {
-                    return ((mem["asr"] as? [String: Any])?["loaded"] as? Bool) ?? false
-                }
-                return false
-            }()
+        // Need to know cold/warm BEFORE transcribe — read the engine status first.
+        engineStatus { [weak self] statusResult in
+            let preLoaded = (try? statusResult.get())?.isWarm ?? false
             self?.transcribe(wavURL: tempURL, cancellable: false) { result in
                 let elapsed = Int(Date().timeIntervalSince(startedAt) * 1000)
                 try? FileManager.default.removeItem(at: tempURL)

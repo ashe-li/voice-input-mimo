@@ -29,4 +29,4 @@ refine（quick mode）收到 `503 + Retry-After` 時：
 - 新錄音 interrupt 會取消 pending 重試：`generation` 世代計數器 + `armRetry`/`executeRetryIfCurrent` 雙層檢查，cancel 落在任何時序點都攔得下，過期重試不會執行、不會覆蓋新 job 的 `currentTask`
 - 重試觸發時記 `.notice` 級 log（Console.app 可觀測機制是否生效）
 
-測試：`LLMPrewarmTests`（18）、`LLMRefineRetryTests`（18，含 4 個注入式排程的競態測試）。
+測試：`LLMPrewarmTests`（19）、`LLMRefineRetryTests`（18，含 4 個注入式排程的競態測試）。

@@ -116,7 +116,7 @@ DMG 內附 `README-INSTALL.txt`（中英雙語）有同樣的步驟。
 | `Ctrl + Option + R`（按住） | Park mode — 錄音 + 存 trace + 存 Clipboard History，**不貼上**（給「先講起來放著」場景） |
 | `⌘ + ,` | 開 Settings |
 | `⌘ + ⌥ + H` | Clipboard History（看歷次轉錄結果） |
-| `⌘ + ⌥ + M` | Model Memory monitor（看 ASR / LLM 模型 RSS） |
+| `⌘ + ⌥ + M` | Model Memory monitor（看 ASR 記憶體與 ASR / LLM 載入狀態） |
 
 錄音熱鍵可在 `Settings → Shortcuts` 改（5 個 preset：Disabled / Fn / Control+Option+Space / Control+Option+V / Command+Shift+Space），primary + secondary 兩條獨立綁定。Ctrl+Option 系列的 cycle / park 各自有獨立 toggle，預設都開啟。
 

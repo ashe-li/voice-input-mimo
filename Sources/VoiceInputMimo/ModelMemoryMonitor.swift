@@ -12,18 +12,44 @@ enum ModelMemoryParser {
     /// only a gateway that can't be reached is shown as unreachable (by the caller).
     static func parseASRStatus(_ status: ASREngineStatus) -> ModelMemoryRow {
         if let engine = status.engine { return parseASR(engine) }
-        let state: String
-        switch status.state {
-        case .cold, .stopping: state = "未載入"
-        case .starting: state = "載入中"
-        case .ready, .unknown: state = "status unavailable"
-        }
         return ModelMemoryRow(
             name: "Speech model",
-            state: state,
+            state: status.state == .ready ? unavailable : label(for: status.state),
             primaryMB: nil,
             detail: "gateway 按需啟動"
         )
+    }
+
+    /// Row for the text model, from the `llm` block of the gateway's `/health`. The
+    /// gateway doesn't report the model's memory, so that column stays empty. The
+    /// block is missing when the gateway doesn't manage the LLM (or is unreachable).
+    static func parseTextModel(health: [String: Any]?, fallbackDetail: String) -> ModelMemoryRow {
+        guard let llm = health?["llm"] as? [String: Any], let model = llm["model"] as? String else {
+            return ModelMemoryRow(
+                name: "Text model", state: unavailable, primaryMB: nil, detail: fallbackDetail)
+        }
+        let state = (llm["state"] as? String).flatMap(ASREngineStatus.State.init(rawValue:))
+        let inflight = (llm["inflight"] as? Int) ?? 0
+        let detail = [
+            model,
+            (llm["phase"] as? String) == "switching" ? "切換模型中" : nil,
+            (llm["pending"] as? String).map { "等待切換到 \($0)" },
+            inflight > 0 ? "處理中 \(inflight)" : nil,
+        ].compactMap { $0 }.joined(separator: " · ")
+        return ModelMemoryRow(
+            name: "Text model", state: label(for: state ?? .unknown), primaryMB: nil, detail: detail)
+    }
+
+    private static let unavailable = "status unavailable"
+
+    /// Both models run under the same gateway supervisor and share its states.
+    private static func label(for state: ASREngineStatus.State) -> String {
+        switch state {
+        case .cold, .stopping: return "未載入"
+        case .starting: return "載入中"
+        case .ready: return "loaded"
+        case .unknown: return unavailable
+        }
     }
 
     static func parseASR(_ json: [String: Any]) -> ModelMemoryRow {
@@ -51,39 +77,6 @@ enum ModelMemoryParser {
         )
     }
 
-    static func parseEngineManagedTextModel(_ json: [String: Any]) -> ModelMemoryRow? {
-        guard let qwen = json["qwen"] as? [String: Any],
-              (qwen["enabled"] as? Bool) != false
-        else { return nil }
-
-        let observed = qwen["last_observed"] as? [String: Any] ?? [:]
-        let cache = double(observed["cache_mb"])
-        let reachable = (qwen["reachable"] as? Bool) ?? false
-        let base = (qwen["base_url"] as? String) ?? "unknown"
-        let requests = observed["total_requests"].map { "\($0)" } ?? "?"
-        let detail = "\(base) · requests \(requests)"
-
-        return ModelMemoryRow(
-            name: "Text model cache",
-            state: reachable ? "reachable" : "unreachable",
-            primaryMB: cache,
-            detail: detail
-        )
-    }
-
-    static func parseLLMStatus(_ json: [String: Any], baseURL: String) -> ModelMemoryRow {
-        let cache = json["cache"] as? [String: Any] ?? [:]
-        let cacheMB = double(cache["current_memory_mb"])
-        let requests = json["total_requests_processed"].map { "\($0)" } ?? "?"
-        let detail = "\(baseURL) · requests \(requests)"
-        return ModelMemoryRow(
-            name: "Text model",
-            state: "reachable",
-            primaryMB: cacheMB,
-            detail: detail
-        )
-    }
-
     static func formatMB(_ value: Double?) -> String {
         guard let value else { return "-" }
         if value >= 1024 {
@@ -105,69 +98,35 @@ enum ModelMemoryParser {
 final class ModelMemoryMonitor {
     static let shared = ModelMemoryMonitor()
 
+    private let client: ASRClient
+    private let isLLMEnabled: () -> Bool
+
+    init(
+        client: ASRClient = .shared,
+        isLLMEnabled: @escaping () -> Bool = { LLMRefiner.shared.isEnabled }
+    ) {
+        self.client = client
+        self.isLLMEnabled = isLLMEnabled
+    }
+
     func refresh(completion: @escaping ([ModelMemoryRow]) -> Void) {
-        ASRClient.shared.engineStatus { asrResult in
-            var rows: [ModelMemoryRow] = []
-            if case .success(let status) = asrResult {
-                rows.append(ModelMemoryParser.parseASRStatus(status))
-                if let qwen = status.engine.flatMap(ModelMemoryParser.parseEngineManagedTextModel) {
-                    rows.append(qwen)
-                }
-            } else {
-                rows.append(ModelMemoryRow(
+        client.engineStatus { [client, isLLMEnabled] result in
+            let speech = (try? result.get()).map(ModelMemoryParser.parseASRStatus)
+                ?? ModelMemoryRow(
                     name: "Speech model",
                     state: "unreachable",
                     primaryMB: nil,
-                    detail: ASRClient.shared.baseURL
-                ))
-            }
-
-            self.fetchLLMStatus { row in
-                if let row,
-                   !rows.contains(where: { $0.detail.contains(row.detail.components(separatedBy: " · ").first ?? "") }) {
-                    rows.append(row)
-                } else if LLMRefiner.shared.isEnabled,
-                          !rows.contains(where: { $0.name.hasPrefix("Text model") }) {
-                    rows.append(ModelMemoryRow(
-                        name: "Text model",
-                        state: "status unavailable",
-                        primaryMB: nil,
-                        detail: LLMRefiner.shared.apiBaseURL
-                    ))
-                }
-                completion(rows)
-            }
-        }
-    }
-
-    private func fetchLLMStatus(completion: @escaping (ModelMemoryRow?) -> Void) {
-        let configured = LLMRefiner.shared.apiBaseURL
-        guard LLMRefiner.shared.isEnabled,
-              let statusURL = Self.statusURL(from: configured)
-        else {
-            completion(nil)
-            return
-        }
-
-        var request = URLRequest(url: statusURL)
-        request.timeoutInterval = 2
-        URLSession.shared.dataTask(with: request) { data, _, _ in
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                DispatchQueue.main.async { completion(nil) }
+                    detail: client.baseURL
+                )
+            guard isLLMEnabled() else {
+                completion([speech])
                 return
             }
-            let row = ModelMemoryParser.parseLLMStatus(json, baseURL: configured)
-            DispatchQueue.main.async { completion(row) }
-        }.resume()
-    }
-
-    static func statusURL(from baseURL: String) -> URL? {
-        let trimmed = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
-        if trimmed.hasSuffix("/v1") {
-            return URL(string: "\(trimmed)/status")
+            client.health { health in
+                let text = ModelMemoryParser.parseTextModel(
+                    health: try? health.get(), fallbackDetail: client.baseURL)
+                completion([speech, text])
+            }
         }
-        return URL(string: "\(trimmed)/v1/status")
     }
 }

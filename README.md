@@ -21,12 +21,12 @@
 | Service | 預設 endpoint | 用途 |
 |---|---|---|
 | local-llm-backend gateway | `http://127.0.0.1:4000` | ASR (`/v1/audio/transcriptions`) + LLM (`/v1/chat/completions`) 統一入口 |
-| MiMo ASR sidecar（這個 repo 內附） | `http://127.0.0.1:8766` | gateway 的 ASR upstream；`make server-start` 或 app 第一次啟動會自動 spawn |
+| MiMo ASR engine（這個 repo 內附） | 由 gateway 管理（`:8766`） | gateway 的 ASR upstream；第一次轉錄時由 gateway 自動啟動，閒置 10 分鐘後結束。app 不啟動、不停止也不直連它 |
 | LLM backend（任意 OpenAI-compatible） | gateway 設定中指定 | 推薦 [Rapid-MLX](https://github.com/junkboy0315/rapid-mlx) on `:8082`；ollama / vLLM 也行 |
 
-第一次跑 ASR sidecar 會下載 ~4.5 GB 的 INT4 MLX model 到 `~/.cache/mimo-asr/`。之後每次 cold load 只要本機模型完整（有 `config.json`，而且 `model.safetensors.index.json` 列出的權重檔都在），就直接讀本機，不連 HF，所以網路斷了也不影響；檔案不完整才會重新下載。要更新模型，就刪掉 `~/.cache/mimo-asr/` 底下對應的目錄，下次 cold load 會重新下載。LLM model 自己挑，建議 Qwen3-8B 或同等級以上。
+第一次使用前先跑一次 `MIMO_PRELOAD=1 ./scripts/run-engine.sh`，讓它下載 ~4.5 GB 的 INT4 MLX model 到 `~/.cache/mimo-asr/`，看到 `Application startup complete` 後按 Ctrl-C 結束；gateway 自動啟動引擎時只等 60 秒，等不完下載。之後每次 cold load 只要本機模型完整（有 `config.json`，而且 `model.safetensors.index.json` 列出的權重檔都在），就直接讀本機，不連 HF，所以網路斷了也不影響；檔案不完整才會重新下載。要更新模型，就刪掉 `~/.cache/mimo-asr/` 底下對應的目錄，下次 cold load 會重新下載。LLM model 自己挑，建議 Qwen3-8B 或同等級以上。
 
-> **舊版資訊**：v1 預設直連 ASR sidecar `:8766` 和 LLM backend `:8082/v1`，跳過 gateway。v2+ 改走 gateway。要回到直連，覆寫 `defaults write com.shiun.VoiceInputMimo asrBaseURL "http://127.0.0.1:8766"` + `llmAPIBaseURL "http://127.0.0.1:8082/v1"`。
+> **舊版資訊**：v1 直連 ASR engine 和 LLM backend，之後的版本也曾由 app 自己啟動 ASR engine。現在一律走 gateway，`asrBaseURL` 請維持 `http://127.0.0.1:4000`；舊的 `asrServer*` 設定不再使用。
 
 ---
 
@@ -150,7 +150,7 @@ make install        # 上面 + 複製到 /Applications/
 cd engine
 pip install -r requirements.txt   # 或 uv sync
 cd ..
-make server-start                 # 背景啟動 ASR engine on :8766
+MIMO_PRELOAD=1 ./scripts/run-engine.sh   # 前景啟動 engine（下載模型或除錯用；平常由 gateway 啟動）
 ```
 
 `cert-setup` 完後**第一次** `make build` 會跳一個 SecurityAgent 對話框問「codesign 想用 private key」— 點 **Always Allow** 一次，後面 build/install/dmg 都靜默。沒跑 `cert-setup` 的話 `make build` 會 fallback 到 ad-hoc 簽（每次 install TCC 會 reset，不推薦）。
@@ -212,7 +212,7 @@ zhtw-mcp ruleset 是給書面文字用的，直接套在語音上會改掉原話
 uv run --no-project --python 3.12 --with pytest -- python -m pytest -q engine/tests
 ```
 
-改完要重啟 engine 才會生效：在 VIM 設定的 ASR Server 頁重啟，或直接重開 VIM。engine 是延遲載入規則，重啟後第一次轉錄前 `/v1/health` 的 `zhtw_rules_loaded` 會是 0。
+改完要重啟 engine 才會生效：`curl -X POST http://127.0.0.1:4000/v1/admin/release-all` 讓 gateway 停掉它（會一併釋放 LLM），下次轉錄就會啟動新的。engine 是延遲載入規則，重啟後第一次轉錄前 `/v1/health` 的 `zhtw_rules_loaded` 會是 0。
 
 ## 環境變數（ASR engine）
 
@@ -222,7 +222,7 @@ uv run --no-project --python 3.12 --with pytest -- python -m pytest -q engine/te
 | `MIMO_MODEL_ROOT` | `~/.cache/mimo-asr` | 模型存放位置 |
 | `MIMO_PRELOAD` | `0` | `1` = 啟動就 load（首次啟動慢但首請求快） |
 | `MIMO_DEFAULT_LANGUAGE` | `auto` | 缺省語言 hint |
-| `PORT` | `8766` | HTTP port（舊版是 8765，UserDefaults 一次性 migrate） |
+| `PORT` | `8766` | HTTP port；由 gateway 啟動時取自它的 `ASR_MIMO_URL` |
 
 ## 開發 / 預覽快速通道
 
@@ -232,7 +232,7 @@ uv run --no-project --python 3.12 --with pytest -- python -m pytest -q engine/te
 VOICE_INPUT_MIMO_PREVIEW=1 swift run
 ```
 
-開 regular activation policy、自動開 Clipboard History + Model Memory window 並注入 sample archive、跳過 LocalASRServer 啟動。改 SwiftUI view 用這個迭代最快。
+開 regular activation policy、自動開 Clipboard History + Model Memory window 並注入 sample archive。改 SwiftUI view 用這個迭代最快。
 
 也可以用 `VOICE_INPUT_MIMO_ARCHIVE_PATH=<path>` 把 clipboard archive 指向沙盒檔，不污染正式資料。
 
@@ -244,7 +244,7 @@ voice-input-mimo/
 ├── server/                       baseline 版（fixed idle，保留作對照）
 ├── Sources/VoiceInputMimo/       Swift app（SwiftUI Hybrid：AppKit 殼 + SwiftUI 內容）
 │   ├── Prompts/                  Profile / Skill 系統 — JSON store + builtin catalog + import/export
-│   ├── Settings/                 NavigationSplitView + 7 panes（含 Prompts / History sub-views）
+│   ├── Settings/                 NavigationSplitView + 各設定 pane（含 Prompts / History sub-views）
 │   ├── History/                  ClipboardHistoryView（單 List + Picker + detail strip）
 │   ├── UI/Components/            5 共用元件（HostingWindow / SectionHeading / CardModifier / ...）
 │   ├── *Window.swift             thin NSWindow shells（Settings / ClipboardHistory / ModelMemory）

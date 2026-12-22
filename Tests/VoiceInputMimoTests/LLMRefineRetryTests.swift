@@ -44,7 +44,7 @@ final class LLMRefineRetryTests: XCTestCase {
     }
 
     /// Non-quick queues (default 30s / batch 60s) do NOT retry on 503 — the
-    /// mechanism is only for the quick 5s budget; retrying would either be a no-op
+    /// mechanism is only for the quick 10s budget; retrying would either be a no-op
     /// (default) or downgrade structure(batch) to the 30s default queue.
     func testNonQuickModes_NeverRetryOn503() {
         for mode in ["default", "batch"] {
@@ -54,7 +54,7 @@ final class LLMRefineRetryTests: XCTestCase {
         }
     }
 
-    /// Req 3: non-503 statuses never retry (prevents a retry storm; the 5s-abort
+    /// Req 3: non-503 statuses never retry (prevents a retry storm; the quick-abort
     /// timeout surfaces as a URLError with no 503 and must fall straight through
     /// to the raw-ASR fallback).
     func testNon503Statuses_NeverRetry() {

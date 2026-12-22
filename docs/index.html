@@ -376,10 +376,10 @@
         <h4>⚠️ 還需要兩個 backend</h4>
         <p>
           這個 app 是<strong>前端</strong>，會打 <a href="https://github.com/junkboy0315/local-llm-backend" target="_blank" rel="noopener">local-llm-backend</a> gateway（<code>:4000</code>）。
-          gateway 後面再 fan-out 到 ASR sidecar（本 repo 內附，<code>:8766</code>）和你自選的 LLM backend（推薦 <a href="https://github.com/junkboy0315/rapid-mlx" target="_blank" rel="noopener">Rapid-MLX</a>、Ollama、vLLM 都可）。
+          gateway 後面再 fan-out 到 ASR engine（本 repo 內附，由 gateway 按需啟動、閒置結束）和你自選的 LLM backend（推薦 <a href="https://github.com/junkboy0315/rapid-mlx" target="_blank" rel="noopener">Rapid-MLX</a>、Ollama、vLLM 都可）。
         </p>
         <p>
-          ASR sidecar 第一次跑會下載 ~4.5 GB 的 INT4 MLX model 到 <code>~/.cache/mimo-asr/</code>。LLM 自己挑，建議 Qwen3-8B 或同等級以上。
+          第一次使用前要先手動跑一次 ASR engine，下載 ~4.5 GB 的 INT4 MLX model 到 <code>~/.cache/mimo-asr/</code>（步驟見 README）。LLM 自己挑，建議 Qwen3-8B 或同等級以上。
         </p>
       </div>
     </div>

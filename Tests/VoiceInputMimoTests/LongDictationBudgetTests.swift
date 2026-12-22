@@ -53,18 +53,18 @@ final class LongDictationBudgetTests: XCTestCase {
         XCTAssertEqual(ASRClient.estimatedAudioSeconds(audioBytes: 10), 0)
     }
 
-    /// Short clips keep the previous 60 s floor.
+    /// The floor outlasts the gateway's 60 s `quick` budget (cold start included).
     func testRequestTimeout_ShortClipKeepsFloor() {
-        XCTAssertEqual(ASRClient.requestTimeout(audioBytes: 0), 60)
+        XCTAssertEqual(ASRClient.requestTimeout(audioBytes: 0), 75)
         XCTAssertEqual(ASRClient.requestTimeout(audioBytes: wavBytes(seconds: 5)),
-                       60 + 5 * 0.75, accuracy: 0.001)
+                       75 + 5 * 0.75, accuracy: 0.001)
     }
 
-    /// 193 s of audio gets 60 + 193 × 0.75 ≈ 205 s — well above the ~26 s the
+    /// 193 s of audio gets 75 + 193 × 0.75 ≈ 220 s — well above the ~26 s the
     /// full-length decode measured, and above a capped runaway.
     func testRequestTimeout_LongClipScales() {
         let timeout = ASRClient.requestTimeout(audioBytes: wavBytes(seconds: 193))
-        XCTAssertEqual(timeout, 204.75, accuracy: 0.001)
+        XCTAssertEqual(timeout, 219.75, accuracy: 0.001)
         XCTAssertGreaterThan(timeout, 60)
     }
 

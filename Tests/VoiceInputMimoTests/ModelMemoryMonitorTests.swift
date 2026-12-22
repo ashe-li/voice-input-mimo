@@ -21,6 +21,32 @@ final class ModelMemoryMonitorTests: XCTestCase {
         XCTAssertTrue(row.detail.contains("mlx active 2.00 GB"))
     }
 
+    func testColdEngineIsNotLoadedRatherThanUnreachable() {
+        let row = ModelMemoryParser.parseASRStatus(
+            ASREngineStatus(json: ["state": "cold", "ownership": "none", "engine": NSNull()]))
+        XCTAssertEqual(row.name, "Speech model")
+        XCTAssertEqual(row.state, "未載入")
+        XCTAssertNil(row.primaryMB)
+    }
+
+    func testReadyEngineUsesItsMemoryReport() {
+        let row = ModelMemoryParser.parseASRStatus(ASREngineStatus(json: [
+            "state": "ready",
+            "engine": ["memory": ["phys_mb": 5836.0], "asr": ["loaded": true]],
+        ]))
+        XCTAssertEqual(row.state, "loaded")
+        XCTAssertEqual(row.primaryMB, 5836.0)
+    }
+
+    func testStartingEngineAndMissingReportHaveTheirOwnStates() {
+        func state(_ value: String) -> String {
+            ModelMemoryParser.parseASRStatus(ASREngineStatus(json: ["state": value])).state
+        }
+        XCTAssertEqual(state("starting"), "載入中")
+        XCTAssertEqual(state("stopping"), "未載入")
+        XCTAssertEqual(state("ready"), "status unavailable")
+    }
+
     func testParseEngineManagedTextModelReadsOnlyEngineReportedCache() {
         let row = ModelMemoryParser.parseEngineManagedTextModel([
             "qwen": [

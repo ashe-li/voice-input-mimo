@@ -8,6 +8,24 @@ struct ModelMemoryRow: Equatable {
 }
 
 enum ModelMemoryParser {
+    /// Row for the speech model. A stopped engine is a normal state ("未載入"), so
+    /// only a gateway that can't be reached is shown as unreachable (by the caller).
+    static func parseASRStatus(_ status: ASREngineStatus) -> ModelMemoryRow {
+        if let engine = status.engine { return parseASR(engine) }
+        let state: String
+        switch status.state {
+        case .cold, .stopping: state = "未載入"
+        case .starting: state = "載入中"
+        case .ready, .unknown: state = "status unavailable"
+        }
+        return ModelMemoryRow(
+            name: "Speech model",
+            state: state,
+            primaryMB: nil,
+            detail: "gateway 按需啟動"
+        )
+    }
+
     static func parseASR(_ json: [String: Any]) -> ModelMemoryRow {
         let memory = json["memory"] as? [String: Any] ?? [:]
         let asr = json["asr"] as? [String: Any] ?? [:]
@@ -88,11 +106,11 @@ final class ModelMemoryMonitor {
     static let shared = ModelMemoryMonitor()
 
     func refresh(completion: @escaping ([ModelMemoryRow]) -> Void) {
-        ASRClient.shared.adminMemory { asrResult in
+        ASRClient.shared.engineStatus { asrResult in
             var rows: [ModelMemoryRow] = []
-            if case .success(let json) = asrResult {
-                rows.append(ModelMemoryParser.parseASR(json))
-                if let qwen = ModelMemoryParser.parseEngineManagedTextModel(json) {
+            if case .success(let status) = asrResult {
+                rows.append(ModelMemoryParser.parseASRStatus(status))
+                if let qwen = status.engine.flatMap(ModelMemoryParser.parseEngineManagedTextModel) {
                     rows.append(qwen)
                 }
             } else {

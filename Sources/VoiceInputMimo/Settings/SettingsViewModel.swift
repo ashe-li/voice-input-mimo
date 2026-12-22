@@ -3,13 +3,13 @@ import Observation
 
 /// MainActor-isolated `@Observable` view model that drives every SwiftUI
 /// settings pane. Holds the selected sidebar pane and a snapshot of every
-/// editable preference (shortcuts, ASR, server config, LLM refinement).
+/// editable preference (shortcuts, ASR, LLM refinement).
 ///
 /// View body has no I/O — every probe / save / browse / reset action goes
 /// through methods on this class, which call back into the singleton services
-/// (ASRClient / LocalASRServer / LLMRefiner) and republish updated state.
+/// (ASRClient / LLMRefiner) and republish updated state.
 ///
-/// Phase 3 does not refactor ASRClient / LocalASRServer behind protocols; the
+/// Phase 3 does not refactor ASRClient behind a protocol; the
 /// LLM side already has the `Refining` abstraction (Phase 2) and is injected.
 /// Tests cover the UserDefaults round-trip and selectedPane mutations.
 @MainActor
@@ -32,16 +32,6 @@ final class SettingsViewModel {
     var asrLanguage: String = "auto"
     var asrOutputLocale: String = "zh-TW"
     var asrProbeStatus: StatusLine = .idle
-
-    // MARK: - ASR server (local supervisor)
-
-    var serverDir: String = ""
-    var serverPython: String = ""
-    var serverPort: String = ""
-    var serverPrecision: String = "int4"
-    var serverModelRoot: String = ""
-    var serverPreload: Bool = false
-    var serverStatus: StatusLine = .idle
 
     // MARK: - LLM refinement
 
@@ -85,14 +75,6 @@ final class SettingsViewModel {
         asrLanguage = asr.language
         asrOutputLocale = asr.outputLocale
 
-        let server = LocalASRServer.Configuration.current()
-        serverDir = server.serverDir
-        serverPython = server.pythonPath
-        serverPort = String(server.port)
-        serverPrecision = server.precision
-        serverModelRoot = server.modelRoot
-        serverPreload = server.preload
-
         llmEnabled = refiner.isEnabled
         llmEnglishMode = (refiner as? LLMRefiner)?.claudeCodeModeEnabled ?? false
         llmBaseURL = refiner.apiBaseURL
@@ -116,8 +98,6 @@ final class SettingsViewModel {
         asr.language = asrLanguage
         asr.outputLocale = asrOutputLocale
 
-        applyServerFields()
-
         // Mirror the AppKit form's invariant: enabling English mode implies
         // LLM enabled. Pure cleanup mode keeps LLM enabled flag user-driven.
         refiner.isEnabled = llmEnglishMode || llmEnabled
@@ -128,17 +108,6 @@ final class SettingsViewModel {
         refiner.apiBaseURL = llmBaseURL
         refiner.apiKey = llmAPIKey
         refiner.model = llmModel
-    }
-
-    func applyServerFields() {
-        var c = LocalASRServer.Configuration.current()
-        c.serverDir = serverDir.trimmingCharacters(in: .whitespaces)
-        c.pythonPath = serverPython.trimmingCharacters(in: .whitespaces)
-        c.port = Int(serverPort) ?? c.port
-        c.precision = serverPrecision
-        c.modelRoot = serverModelRoot.trimmingCharacters(in: .whitespaces)
-        c.preload = serverPreload
-        c.write()
     }
 
     // MARK: - Actions
@@ -207,26 +176,6 @@ final class SettingsViewModel {
         }
     }
 
-    func applyAndRestartServer() {
-        applyServerFields()
-        let config = LocalASRServer.Configuration.current()
-        if let err = config.validate() {
-            serverStatus = .failure("✕ \(err.localizedDescription)")
-            return
-        }
-        serverStatus = .info("Restarting…")
-        LocalASRServer.shared.restart { [weak self] result in
-            guard let self else { return }
-            Task { @MainActor in
-                switch result {
-                case .success:
-                    self.serverStatus = .success("✅ Running on :\(config.port)")
-                case .failure(let error):
-                    self.serverStatus = .failure("❌ \(error.localizedDescription)")
-                }
-            }
-        }
-    }
 }
 
 /// Status line state used by every probe / save action. Maps to label tint

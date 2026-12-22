@@ -125,6 +125,18 @@ final class LLMPrewarmTests: XCTestCase {
         XCTAssertEqual(sent, 1)
     }
 
+    /// A Settings test started during a dictation must not displace it.
+    func testSeveralHeldRefinesAllRunOnceInOrder() {
+        let refiner = LLMRefiner()
+        refiner.scheduleRetryAfter = { _, _ in }
+        var sent: [Int] = []
+        refiner.warmUpDidStart()
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent.append(1) }
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent.append(2) }
+        refiner.warmUpDidFinish()
+        XCTAssertEqual(sent, [1, 2])
+    }
+
     func testCancelDropsTheHeldRefine() {
         let refiner = LLMRefiner()
         refiner.scheduleRetryAfter = { _, _ in }

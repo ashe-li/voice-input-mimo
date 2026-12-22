@@ -1382,6 +1382,8 @@ extension AppDelegate: JobRunner {
         }
 
         let requestId = job.wavURL.deletingPathExtension().lastPathComponent
+        // Read now: the user may switch modes before the refine answers.
+        let sentPrompt = refiner.upcomingSystemPrompt(capturedContext: job.capturedContext)
         refiner.refine(
             asr,
             requestId: requestId,
@@ -1408,18 +1410,18 @@ extension AppDelegate: JobRunner {
             case .success(let refined):
                 // Real refine succeeded → LLM backend is hot. Stamp so the next
                 // record-start prewarm is skipped within the idle window (mirror
-                // of the ASR stamp in transcribeJob). refine() delivers this on
-                // the main queue, so the clock mutation stays main-thread.
-                self?.llmWarmState.recordActivity(
-                    at: Date(),
-                    prompt: refiner.upcomingSystemPrompt(capturedContext: job.capturedContext))
+                // of the ASR stamp in transcribeJob). A workflow chain answers off
+                // the main queue, so hop there to keep the state main-thread only.
+                DispatchQueue.main.async {
+                    self?.llmWarmState.recordActivity(at: Date(), prompt: sentPrompt)
+                }
                 let final = refined.isEmpty ? asr : refined
                 job.tracer.recordLLM(final, mode: activeMode.rawValue)
                 completion(.success(final))
             case .failure(let error):
                 NSLog("[AppDelegate] LLM failed (job=%@): %@",
                       job.id.uuidString, error.localizedDescription)
-                self?.llmWarmState.invalidate()
+                DispatchQueue.main.async { self?.llmWarmState.invalidate() }
                 self?.overlayPanel.transition(
                     to: .error("LLM: \(error.localizedDescription)")
                 )

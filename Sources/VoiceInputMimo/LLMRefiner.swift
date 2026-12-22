@@ -474,8 +474,9 @@ final class LLMRefiner {
     /// Warmups sent and not answered yet. Main-queue only.
     private var warmUpsInFlight = 0
 
-    /// The refine held back until the warmup answers. Main-queue only.
-    private var pendingSend: DispatchWorkItem?
+    /// Refines held back until the warmup answers: usually one, more if a Settings
+    /// test runs during a dictation. Main-queue only.
+    private var pendingSends: [DispatchWorkItem] = []
 
     /// Longest a refine is held back: a cold process start plus reading the prompt
     /// takes about 11s. After that, sending anyway beats waiting on a stuck warmup.
@@ -487,11 +488,13 @@ final class LLMRefiner {
     func runWhenWarm(generation: Int, _ body: @escaping () -> Void) {
         guard generation == self.generation else { return }
         guard warmUpsInFlight > 0 else { return body() }
+        var sent = false  // both the warmup's answer and the timer may run this
         let work = DispatchWorkItem { [weak self] in
-            self?.pendingSend = nil
+            guard !sent else { return }
+            sent = true
             self?.executeRetryIfCurrent(generation: generation, body)
         }
-        pendingSend = work
+        pendingSends.append(work)
         scheduleRetryAfter(Self.maxWarmUpWait, work)
     }
 
@@ -500,9 +503,13 @@ final class LLMRefiner {
     /// Success or not: a failed warmup must not hold the refine back either.
     func warmUpDidFinish() {
         warmUpsInFlight -= 1
-        guard warmUpsInFlight == 0, let work = pendingSend else { return }
-        work.perform()
-        work.cancel()  // so the maxWarmUpWait timer can't run it again
+        guard warmUpsInFlight == 0 else { return }
+        let held = pendingSends
+        pendingSends = []
+        for work in held {
+            work.perform()
+            work.cancel()
+        }
     }
 
     func cancel() {
@@ -513,8 +520,8 @@ final class LLMRefiner {
         currentTask = nil
         pendingRetryWork?.cancel()
         pendingRetryWork = nil
-        pendingSend?.cancel()
-        pendingSend = nil
+        pendingSends.forEach { $0.cancel() }
+        pendingSends = []
     }
 
     // MARK: - Mode dispatch

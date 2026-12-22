@@ -65,6 +65,110 @@ final class LLMPrewarmTests: XCTestCase {
         XCTAssertFalse(state.needsWarmUp(now: t0))
     }
 
+    /// Hot for one prompt is not hot for another: switching apps switches prompts.
+    func testDifferentPrompt_NeedsWarmUpEvenWhenRecent() {
+        let t0 = Date()
+        var state = LLMWarmState(idleThreshold: idle)
+        state.recordActivity(at: t0, prompt: "A")
+        XCTAssertFalse(state.needsWarmUp(now: t0, prompt: "A"))
+        XCTAssertTrue(state.needsWarmUp(now: t0, prompt: "B"))
+        XCTAssertTrue(state.needsWarmUp(now: t0, prompt: nil))
+    }
+
+    /// A failed refine must not leave the state looking hot.
+    func testInvalidate_NeedsWarmUpAgain() {
+        let t0 = Date()
+        var state = LLMWarmState(idleThreshold: idle)
+        state.recordActivity(at: t0, prompt: "A")
+        state.invalidate()
+        XCTAssertTrue(state.needsWarmUp(now: t0, prompt: "A"))
+    }
+
+    // MARK: - LLMRefiner.runWhenWarm
+
+    func testRefineRunsAtOnceWhenNoWarmUpInFlight() {
+        let refiner = LLMRefiner()
+        var sent = 0
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent += 1 }
+        XCTAssertEqual(sent, 1)
+    }
+
+    /// Held until the warmup answers, then sent exactly once even if the wait
+    /// timer fires later.
+    func testRefineWaitsForWarmUpAndRunsOnce() {
+        let refiner = LLMRefiner()
+        var timer: DispatchWorkItem?
+        refiner.scheduleRetryAfter = { _, work in timer = work }
+        var sent = 0
+        refiner.warmUpDidStart()
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent += 1 }
+        XCTAssertEqual(sent, 0)
+        refiner.warmUpDidFinish()
+        XCTAssertEqual(sent, 1)
+        XCTAssertEqual(timer?.isCancelled, true)
+    }
+
+    /// A stuck warmup only delays the refine up to the cap.
+    func testStuckWarmUp_RefineRunsWhenTimerFires() {
+        let refiner = LLMRefiner()
+        var timer: DispatchWorkItem?
+        refiner.scheduleRetryAfter = { delay, work in
+            XCTAssertEqual(delay, LLMRefiner.maxWarmUpWait)
+            timer = work
+        }
+        var sent = 0
+        refiner.warmUpDidStart()
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent += 1 }
+        timer?.perform()
+        XCTAssertEqual(sent, 1)
+        refiner.warmUpDidFinish()
+        XCTAssertEqual(sent, 1)
+    }
+
+    /// A Settings test started during a dictation must not displace it.
+    func testSeveralHeldRefinesAllRunOnceInOrder() {
+        let refiner = LLMRefiner()
+        refiner.scheduleRetryAfter = { _, _ in }
+        var sent: [Int] = []
+        refiner.warmUpDidStart()
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent.append(1) }
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent.append(2) }
+        refiner.warmUpDidFinish()
+        XCTAssertEqual(sent, [1, 2])
+    }
+
+    func testCancelDropsTheHeldRefine() {
+        let refiner = LLMRefiner()
+        refiner.scheduleRetryAfter = { _, _ in }
+        var sent = 0
+        refiner.warmUpDidStart()
+        refiner.runWhenWarm(generation: refiner.currentGeneration) { sent += 1 }
+        refiner.cancel()
+        refiner.warmUpDidFinish()
+        XCTAssertEqual(sent, 0)
+    }
+
+    // MARK: - Prompt prediction
+
+    func testPredictableMode() {
+        XCTAssertEqual(LLMRefiner.predictableMode(for: .singleMode(.refine)), .refine)
+        XCTAssertEqual(LLMRefiner.predictableMode(for: .singleMode(.claudeCode)), .claudeCode)
+        XCTAssertEqual(LLMRefiner.predictableMode(for: .workflowMissing(workflowId: "x")), .refine)
+        XCTAssertNil(LLMRefiner.predictableMode(for: .singleMode(.structure)),
+                     "structure picks its prompt from the transcript")
+    }
+
+    /// The system message must match the refine's byte for byte, first in the list:
+    /// the backend caches by prefix.
+    func testMakeWarmUpRequest_SendsTheRefineSystemPromptFirst() throws {
+        let body = try XCTUnwrap(
+            LLMRefiner.shared.makeWarmUpRequest(systemPrompt: "潤飾規則")?.httpBody)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let messages = try XCTUnwrap(json["messages"] as? [[String: String]])
+        XCTAssertEqual(messages.map { $0["role"] }, ["system", "user"])
+        XCTAssertEqual(messages.first?["content"], "潤飾規則")
+    }
+
     // MARK: - LLMRefiner.warmUpSucceeded
 
     /// Req ③: only a 2xx confirms the backend is hot.
@@ -93,7 +197,7 @@ final class LLMPrewarmTests: XCTestCase {
     // MARK: - LLMRefiner.makeWarmUpRequest
 
     /// Req ⑤: the warmup request must route through a non-`quick` gateway queue
-    /// (quick's 5s timeout aborts a cold load) and carry a client timeout long
+    /// (quick's 10s timeout aborts a cold load) and carry a client timeout long
     /// enough to ride out a heavy cold load, with a minimal `max_tokens`.
     func testMakeWarmUpRequest_UsesNonQuickModeAndLongTimeout() throws {
         guard let request = LLMRefiner.shared.makeWarmUpRequest() else {

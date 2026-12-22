@@ -233,14 +233,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Cold-load mitigation for LLM refine, mirroring `prewarmIfStale()` for ASR.
     /// Fires a fire-and-forget warmup in parallel with recording so the LLM
     /// finishes any Rapid-MLX cold-load inside the record+ASR window — masking it
-    /// instead of paying it as a refine that a 5s gateway abort degrades to raw
-    /// ASR. No-op when a hot LLM was confirmed within the idle window; the first
-    /// recording after launch (never-confirmed) always warms.
+    /// instead of paying it as a refine that a gateway timeout degrades to raw
+    /// ASR. Sends the system prompt this recording will be refined with, so that
+    /// prompt is cached too. No-op when a hot LLM was confirmed with the same prompt
+    /// within the idle window; the first recording after launch always warms.
     private func prewarmLLMIfStale() {
-        guard llmWarmState.needsWarmUp(now: Date()) else { return }
-        LLMRefiner.shared.warmUp { [weak self] in
+        let prompt = LLMRefiner.shared.upcomingSystemPrompt(capturedContext: contextAtKeyDown)
+        guard llmWarmState.needsWarmUp(now: Date(), prompt: prompt) else { return }
+        LLMRefiner.shared.warmUp(systemPrompt: prompt) { [weak self] in
             // Delivered on the main queue by warmUp() — safe to mutate the clock.
-            self?.llmWarmState.recordActivity(at: Date())
+            self?.llmWarmState.recordActivity(at: Date(), prompt: prompt)
         }
     }
 
@@ -1380,6 +1382,8 @@ extension AppDelegate: JobRunner {
         }
 
         let requestId = job.wavURL.deletingPathExtension().lastPathComponent
+        // Read now: the user may switch modes before the refine answers.
+        let sentPrompt = refiner.upcomingSystemPrompt(capturedContext: job.capturedContext)
         refiner.refine(
             asr,
             requestId: requestId,
@@ -1406,15 +1410,18 @@ extension AppDelegate: JobRunner {
             case .success(let refined):
                 // Real refine succeeded → LLM backend is hot. Stamp so the next
                 // record-start prewarm is skipped within the idle window (mirror
-                // of the ASR stamp in transcribeJob). refine() delivers this on
-                // the main queue, so the clock mutation stays main-thread.
-                self?.llmWarmState.recordActivity(at: Date())
+                // of the ASR stamp in transcribeJob). A workflow chain answers off
+                // the main queue, so hop there to keep the state main-thread only.
+                DispatchQueue.main.async {
+                    self?.llmWarmState.recordActivity(at: Date(), prompt: sentPrompt)
+                }
                 let final = refined.isEmpty ? asr : refined
                 job.tracer.recordLLM(final, mode: activeMode.rawValue)
                 completion(.success(final))
             case .failure(let error):
                 NSLog("[AppDelegate] LLM failed (job=%@): %@",
                       job.id.uuidString, error.localizedDescription)
+                DispatchQueue.main.async { self?.llmWarmState.invalidate() }
                 self?.overlayPanel.transition(
                     to: .error("LLM: \(error.localizedDescription)")
                 )

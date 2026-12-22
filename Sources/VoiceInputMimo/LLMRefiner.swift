@@ -182,39 +182,10 @@ final class LLMRefiner {
             return
         }
 
-        let rawMode = mode ?? Self.activeModeFromToggles(
-            claudeCodeEnabled: claudeCodeModeEnabled,
-            structureEnabled: structureModeEnabled,
-            contextAwareEnabled: contextAwareModeEnabled
-        )
-        // contextAware delegates either to a concrete mode (`.mode(.refine)`)
-        // or to a named workflow chain (Sprint 3.2). The workflow path
-        // bypasses the prompt-resolution / single LLM-call code below entirely
-        // — it runs the chain via WorkflowExecutor and returns the chain's
-        // final output via completion. Missing workflow falls back to refine.
-        // Capture the ToneMatch when routing through contextAware so we can
-        // emit telemetry — `decideDispatch` only needs the delegate but
-        // routingCallback wants the source/index/prefix too.
-        let toneMatch: ToneMatch? = rawMode == .contextAware
-            ? ToneMapping.resolveWithMatch(
-                // Prefer the context captured at hotkey-down time. By the
-                // time refine() runs, ASR has already finished and the
-                // user may have switched focus (or the HUD overlay may
-                // have stolen frontmost) — late capture would route to
-                // the wrong app's rule. fall back to a live capture only
-                // when callers don't pre-capture (e.g. tests, Settings
-                // "Test" button).
-                context: capturedContext ?? ContextCapture.capture(),
-                userRules: (try? ToneMappingStore.shared.loadAll()) ?? []
-            )
-            : nil
+        let (rawMode, toneMatch, dispatchDecision) = resolveDispatch(
+            mode: mode, capturedContext: capturedContext)
 
         let resolvedMode: RefineMode
-        let dispatchDecision = Self.decideDispatch(
-            rawMode: rawMode,
-            delegate: toneMatch?.delegate,
-            findWorkflow: { try? WorkflowStore.shared.find(id: $0) }
-        )
         // Emit routing telemetry before executing dispatch — caller persists
         // even if the LLM call or workflow run subsequently fails.
         if let routingCallback {
@@ -263,15 +234,7 @@ final class LLMRefiner {
                 userDefaults: .standard
             )
         }
-        // Glossary injection — append user-defined proper nouns so the LLM
-        // preserves canonical spellings (fokus, ABC-1234, etc.). Empty
-        // glossary returns the base prompt unchanged; failures (store IO)
-        // also degrade to base prompt rather than aborting the request.
-        let glossaryEntries = (try? GlossaryStore.shared.loadAll()) ?? []
-        let systemPrompt = GlossaryInjector.inject(
-            systemPrompt: basePrompt,
-            entries: glossaryEntries
-        )
+        let systemPrompt = Self.withGlossary(basePrompt)
 
         let resolvedModel = activeProfile?.modelOverride ?? model
         let resolvedTemp = activeProfile?.temperature ?? (resolvedMode == .claudeCode ? 0.2 : 0.3)
@@ -298,7 +261,11 @@ final class LLMRefiner {
             isRetry: false,
             generation: generation
         )
-        performRefineRequest(attempt, completion: completion)
+        DispatchQueue.main.async { [weak self] in
+            self?.runWhenWarm(generation: attempt.generation) {
+                self?.performRefineRequest(attempt, completion: completion)
+            }
+        }
     }
 
     /// Immutable per-attempt parameters for one refine HTTP send. Bundled so the
@@ -504,6 +471,47 @@ final class LLMRefiner {
         body()
     }
 
+    /// Warmups sent and not answered yet. Main-queue only.
+    private var warmUpsInFlight = 0
+
+    /// Refines held back until the warmup answers: usually one, more if a Settings
+    /// test runs during a dictation. Main-queue only.
+    private var pendingSends: [DispatchWorkItem] = []
+
+    /// Longest a refine is held back: a cold process start plus reading the prompt
+    /// takes about 11s. After that, sending anyway beats waiting on a stuck warmup.
+    static let maxWarmUpWait: TimeInterval = 15
+
+    /// Run `body` now, or once the warmup in flight has answered. Sending earlier
+    /// makes both read the whole prompt side by side: the refine still dies at
+    /// quick's timeout and the warmup takes twice as long. Internal for tests.
+    func runWhenWarm(generation: Int, _ body: @escaping () -> Void) {
+        guard generation == self.generation else { return }
+        guard warmUpsInFlight > 0 else { return body() }
+        var sent = false  // both the warmup's answer and the timer may run this
+        let work = DispatchWorkItem { [weak self] in
+            guard !sent else { return }
+            sent = true
+            self?.executeRetryIfCurrent(generation: generation, body)
+        }
+        pendingSends.append(work)
+        scheduleRetryAfter(Self.maxWarmUpWait, work)
+    }
+
+    func warmUpDidStart() { warmUpsInFlight += 1 }
+
+    /// Success or not: a failed warmup must not hold the refine back either.
+    func warmUpDidFinish() {
+        warmUpsInFlight -= 1
+        guard warmUpsInFlight == 0 else { return }
+        let held = pendingSends
+        pendingSends = []
+        for work in held {
+            work.perform()
+            work.cancel()
+        }
+    }
+
     func cancel() {
         // Bump first: invalidates any in-flight retry (armed or mid-schedule) even
         // if it races this call on the main queue.
@@ -512,6 +520,8 @@ final class LLMRefiner {
         currentTask = nil
         pendingRetryWork?.cancel()
         pendingRetryWork = nil
+        pendingSends.forEach { $0.cancel() }
+        pendingSends = []
     }
 
     // MARK: - Mode dispatch
@@ -529,7 +539,7 @@ final class LLMRefiner {
 
     /// Map our internal RefineMode to the local-llm-backend gateway's mode field.
     /// The gateway routes by mode to per-mode priority queue + timeout config:
-    ///   quick   (priority 10, 5s timeout, max_inflight 1) — refine: short single-line cleanup
+    ///   quick   (priority 10, 10s timeout, max_inflight 1) — refine: short single-line cleanup
     ///   default (priority 5, 30s timeout)                — claudeCode: medium with reasoning
     ///   batch   (priority 1, 60s timeout)                — structure: long multi-section markdown
     /// Outcome of resolving `rawMode` + `ToneDelegate` into a concrete
@@ -637,9 +647,75 @@ final class LLMRefiner {
         }
     }
 
+    // MARK: - Prompt resolution shared by refine() and the warmup
+
+    /// Pick what a recording will be dispatched to. contextAware delegates either
+    /// to a concrete mode (`.mode(.refine)`) or to a named workflow chain.
+    ///
+    /// The ToneMatch is returned alongside the decision because routing telemetry
+    /// wants the source/index/prefix too.
+    private func resolveDispatch(
+        mode: RefineMode?, capturedContext: CapturedContext?
+    ) -> (rawMode: RefineMode, toneMatch: ToneMatch?, decision: DispatchDecision) {
+        let rawMode = mode ?? Self.activeModeFromToggles(
+            claudeCodeEnabled: claudeCodeModeEnabled,
+            structureEnabled: structureModeEnabled,
+            contextAwareEnabled: contextAwareModeEnabled
+        )
+        let toneMatch: ToneMatch? = rawMode == .contextAware
+            ? ToneMapping.resolveWithMatch(
+                // Prefer the context captured at hotkey-down time. By the time
+                // refine() runs, ASR has already finished and the user may have
+                // switched focus (or the HUD overlay may have stolen frontmost) —
+                // late capture would route to the wrong app's rule. Fall back to a
+                // live capture only when callers don't pre-capture (e.g. tests,
+                // Settings "Test" button).
+                context: capturedContext ?? ContextCapture.capture(),
+                userRules: (try? ToneMappingStore.shared.loadAll()) ?? []
+            )
+            : nil
+        let decision = Self.decideDispatch(
+            rawMode: rawMode,
+            delegate: toneMatch?.delegate,
+            findWorkflow: { try? WorkflowStore.shared.find(id: $0) }
+        )
+        return (rawMode, toneMatch, decision)
+    }
+
+    /// Glossary injection — append user-defined proper nouns so the LLM preserves
+    /// canonical spellings (fokus, ABC-1234, etc.). Empty glossary returns the base
+    /// prompt unchanged; store IO failures also degrade to the base prompt rather
+    /// than aborting the request.
+    private static func withGlossary(_ basePrompt: String) -> String {
+        GlossaryInjector.inject(
+            systemPrompt: basePrompt,
+            entries: (try? GlossaryStore.shared.loadAll()) ?? []
+        )
+    }
+
+    /// The exact system prompt a recording made in `capturedContext` will be
+    /// refined with, or nil when it can't be known before the transcript exists
+    /// (structure picks its profile from the text; workflows run several prompts).
+    func upcomingSystemPrompt(capturedContext: CapturedContext?) -> String? {
+        guard let mode = Self.predictableMode(
+            for: resolveDispatch(mode: nil, capturedContext: capturedContext).decision)
+        else { return nil }
+        return Self.withGlossary(Self.resolveSystemPrompt(
+            for: mode, store: PromptStore.shared, userDefaults: .standard))
+    }
+
+    /// The mode whose system prompt doesn't depend on the transcript, if any.
+    static func predictableMode(for decision: DispatchDecision) -> RefineMode? {
+        switch decision {
+        case .singleMode(.structure), .workflow: return nil
+        case .singleMode(let mode): return mode
+        case .workflowMissing: return .refine
+        }
+    }
+
     // MARK: - Cold-load warmup
 
-    /// Gateway queue for the warmup probe. Deliberately NOT `quick`: quick's 5s
+    /// Gateway queue for the warmup probe. Deliberately NOT `quick`: quick's 10s
     /// gateway timeout aborts a Rapid-MLX cold load (heavy cold ≥14–25s) — the
     /// exact case warmup exists to hide. `default` (30s gateway queue) covers the
     /// observed cold-load range; the residual >30s tail is handled downstream by
@@ -661,10 +737,14 @@ final class LLMRefiner {
     static let warmUpMaxTokens = 1
 
     /// Build the warmup request: a minimal `max_tokens: 1` chat completion routed
-    /// through the non-quick gateway queue. Pure/synchronous so the request shape
-    /// (mode, timeout, max_tokens) is unit-testable without the network. Returns
-    /// nil only when the configured base URL is malformed.
-    func makeWarmUpRequest() -> URLRequest? {
+    /// through the non-quick gateway queue. `systemPrompt` is the one the coming
+    /// refine will use, so the backend also has it in its prefix cache: reading
+    /// that prompt from scratch takes ~5s of quick's 10s, and an aborted request is
+    /// never cached, so without this one timeout can repeat on every later refine.
+    /// Pure/synchronous so the request shape (mode, timeout, max_tokens) is
+    /// unit-testable without the network. Returns nil only when the configured base
+    /// URL is malformed.
+    func makeWarmUpRequest(systemPrompt: String? = nil) -> URLRequest? {
         guard let url = URL(string: "\(normalizedBaseURL())/chat/completions") else {
             return nil
         }
@@ -673,9 +753,10 @@ final class LLMRefiner {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         request.timeoutInterval = Self.warmUpTimeoutSeconds
+        let system = systemPrompt.map { [["role": "system", "content": $0]] } ?? []
         let body: [String: Any] = [
             "model": model,
-            "messages": [["role": "user", "content": Self.warmUpProbeContent]],
+            "messages": system + [["role": "user", "content": Self.warmUpProbeContent]],
             "max_tokens": Self.warmUpMaxTokens,
             "mode": Self.warmUpGatewayMode,
         ]
@@ -696,21 +777,26 @@ final class LLMRefiner {
     /// Fire a fire-and-forget warmup probe to pull the LLM backend hot during the
     /// recording+ASR window, so the first refine after a Rapid-MLX process restart
     /// isn't aborted mid-cold-load. Uses its own URLSession task (NOT `currentTask`)
-    /// so it can never be cancelled by — or cancel — an in-flight refine; the two
-    /// are independent requests the gateway queues on its own side. `onSuccess`
+    /// so it can never be cancelled by — or cancel — an in-flight refine. A refine
+    /// that comes in meanwhile waits for it (`runWhenWarm`). Main queue only. `onSuccess`
     /// runs on the main queue after a confirmed-hot (2xx) response; failures are
     /// logged and swallowed so they never surface to the user or block recording.
-    func warmUp(onSuccess: (() -> Void)? = nil) {
+    func warmUp(systemPrompt: String? = nil, onSuccess: (() -> Void)? = nil) {
         guard isEnabled, isConfigured else { return }
-        guard let request = makeWarmUpRequest() else {
+        guard let request = makeWarmUpRequest(systemPrompt: systemPrompt) else {
             logger.error("warmUp skipped: invalid base URL")
             return
         }
-        URLSession.shared.dataTask(with: request) { _, response, error in
+        warmUpDidStart()
+        URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode
-            if Self.warmUpSucceeded(statusCode: status, error: error) {
+            let ok = Self.warmUpSucceeded(statusCode: status, error: error)
+            DispatchQueue.main.async {
+                if ok { onSuccess?() }
+                self?.warmUpDidFinish()
+            }
+            if ok {
                 logger.debug("warmUp ok (backend hot)")
-                DispatchQueue.main.async { onSuccess?() }
             } else if let error {
                 logger.debug("warmUp failed (benign): \(error.localizedDescription)")
             } else {
@@ -722,11 +808,11 @@ final class LLMRefiner {
     // MARK: - 503-triggered single retry
 
     /// Gateway queue for the 503 retry. Same rationale as `warmUpGatewayMode`:
-    /// upgrade off `quick` (whose 5s abort caused the 503 fast-fail) to `default`
+    /// upgrade off `quick` (whose short timeout caused the 503 fast-fail) to `default`
     /// so the retry gets the 30s budget to ride the residual cold load.
     static let retryGatewayMode = "default"
 
-    /// Gateway queue whose 5s budget the cold-load retry exists to protect. Only
+    /// Gateway queue whose 10s budget the cold-load retry exists to protect. Only
     /// a 503 on this queue triggers a retry (see `decideRetry`).
     static let quickGatewayMode = "quick"
 
@@ -751,9 +837,9 @@ final class LLMRefiner {
     /// only a gateway 503 on the FIRST attempt of a QUICK-queue request; everything
     /// else gives up so the caller falls through to the raw-ASR fallback:
     ///   - already retried → bounds the retry to exactly one (no storm)
-    ///   - non-503 / no HTTP status → not the cold fast-fail (5s-abort timeout
+    ///   - non-503 / no HTTP status → not the cold fast-fail (quick-abort timeout
     ///     surfaces as a URLError with no 503 and must not retry)
-    ///   - non-quick queue → the mechanism is for quick's 5s budget; default(30s)
+    ///   - non-quick queue → the mechanism is for quick's 10s budget; default(30s)
     ///     gains nothing by retrying as default, and structure(batch/60s) would be
     ///     downgraded to the 30s default queue. Their 503s take the failure path.
     static func decideRetry(

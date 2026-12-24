@@ -43,7 +43,11 @@ typealias WorkflowRefiner = @Sendable (_ text: String, _ mode: RefineMode) async
 /// back to the previous step's output (or the original input if step 0
 /// failed) — see REQ-NEW-D acceptance criterion 5.
 final class WorkflowExecutor: @unchecked Sendable {
-    static let shared: WorkflowExecutor = WorkflowExecutor(refiner: defaultRefiner)
+    static let shared: WorkflowExecutor = WorkflowExecutor(refiner: makeRefiner(cancellable: true))
+
+    /// For a workflow started by a Settings test: its steps must not take over the
+    /// cancel handle of a dictation (see `LLMRefiner.refine`'s `cancellable`).
+    static let settingsTest: WorkflowExecutor = WorkflowExecutor(refiner: makeRefiner(cancellable: false))
 
     private let refiner: WorkflowRefiner
 
@@ -55,10 +59,14 @@ final class WorkflowExecutor: @unchecked Sendable {
     /// async/await. `force: true` bypasses the `isEnabled && isConfigured`
     /// gate — a workflow run is an explicit user action, never a passive
     /// background refine, so the gate would be a footgun here.
-    private static let defaultRefiner: WorkflowRefiner = { text, mode in
-        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
-            LLMRefiner.shared.refine(text, mode: mode, force: true) { result in
-                cont.resume(with: result)
+    private static func makeRefiner(cancellable: Bool) -> WorkflowRefiner {
+        { text, mode in
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<String, Error>) in
+                LLMRefiner.shared.refine(
+                    text, mode: mode, force: true, capturedContext: nil, cancellable: cancellable
+                ) { result in
+                    cont.resume(with: result)
+                }
             }
         }
     }

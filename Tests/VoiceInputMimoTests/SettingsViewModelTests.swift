@@ -88,7 +88,6 @@ final class MockRefiner: Refining, @unchecked Sendable {
     var apiKey: String = "key"
     var model: String = "model"
     var lastRefineRequest: String?
-    var cancelCount: Int = 0
 
     func refine(
         _ text: String,
@@ -99,9 +98,5 @@ final class MockRefiner: Refining, @unchecked Sendable {
     ) {
         lastRefineRequest = text
         completion(.success("mocked: \(text)"))
-    }
-
-    func cancel() {
-        cancelCount += 1
     }
 }

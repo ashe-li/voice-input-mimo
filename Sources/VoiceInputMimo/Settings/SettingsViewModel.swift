@@ -136,7 +136,6 @@ final class SettingsViewModel {
     func probeLLM() {
         save()
         llmProbeStatus = .info("Probing \(llmBaseURL)…")
-        refiner.cancel()
         // Reuse LLMRefiner.probeModels via the concrete type. Phase 3
         // intentionally does not extend `Refining` with probeModels (that
         // touches /v1/models, not /chat/completions).

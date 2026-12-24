@@ -405,6 +405,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             tracer.recordError("No audio captured")
             tracer.finalize()
             isParkMode = false
+            // No new segment to enqueue, so resume the one fnDown interrupted.
+            jobQueue.runNextIfIdle()
             return
         }
         tracer.recordAudio(path: wavURL.path)
@@ -921,6 +923,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 overlayPanel.dismiss()
                 isRecording = false
                 updateStatusIcon(recording: false)
+                // The recording is discarded: resume the segment it interrupted.
+                jobQueue.runNextIfIdle()
             }
         }
     }

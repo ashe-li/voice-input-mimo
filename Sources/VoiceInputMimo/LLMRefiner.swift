@@ -13,6 +13,12 @@ enum RefineMode: String, Codable, Sendable {
 final class LLMRefiner {
     static let shared = LLMRefiner()
 
+    private let session: URLSession
+
+    init(session: URLSession = .shared) {
+        self.session = session
+    }
+
     var isEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "llmEnabled") }
         set { UserDefaults.standard.set(newValue, forKey: "llmEnabled") }
@@ -109,6 +115,9 @@ final class LLMRefiner {
     /// pane echoed the Chinese ASR verbatim because the LLM path was skipped.
     var isConfigured: Bool { !apiBaseURL.trimmingCharacters(in: .whitespaces).isEmpty }
 
+    /// The dictation refine in flight, i.e. what `cancel()` targets. Settings tests
+    /// (`cancellable: false`) are never stored here, or they would take the handle
+    /// away from the dictation.
     private var currentTask: URLSessionDataTask?
 
     /// The scheduled 503 retry, if one is pending its `Retry-After` wait. Held so
@@ -156,10 +165,13 @@ final class LLMRefiner {
     /// to the captured-context variant with `nil` so non-recording callers
     /// (Settings "Test" button, Prompts pane preview) keep the original
     /// late-capture behavior — they have no hotkey moment to snapshot from.
+    /// They are also not cancellable: they must not disturb a dictation, and
+    /// `cancel()` drops completions, which would leave their UI waiting forever.
     func refine(_ text: String, requestId: String = "", mode: RefineMode? = nil, force: Bool = false,
                 completion: @escaping (Result<String, Error>) -> Void) {
         refine(text, requestId: requestId, mode: mode, force: force,
-               capturedContext: nil, routingCallback: nil, completion: completion)
+               capturedContext: nil, routingCallback: nil, cancellable: false,
+               completion: completion)
     }
 
     /// Recording-path entry point. `capturedContext` is the frontmost-app
@@ -173,9 +185,13 @@ final class LLMRefiner {
     /// the caller can persist routing telemetry without LLMRefiner taking
     /// a hard dependency on RecordingTracer. `routing` is nil for non-
     /// `.contextAware` input modes — they bypass ToneMapping.
+    ///
+    /// `cancellable`: whether `cancel()` should target this request, as in
+    /// `ASRClient.transcribe`. True for dictation, false for Settings tests.
     func refine(_ text: String, requestId: String = "", mode: RefineMode? = nil, force: Bool = false,
                 capturedContext: CapturedContext?,
                 routingCallback: ((_ inputMode: RefineMode, _ routing: TraceEntry.Routing?) -> Void)? = nil,
+                cancellable: Bool = true,
                 completion: @escaping (Result<String, Error>) -> Void) {
         guard force || (isEnabled && isConfigured) else {
             completion(.success(text))
@@ -196,8 +212,9 @@ final class LLMRefiner {
             resolvedMode = m
         case .workflow(let workflow):
             let inputText = text
+            let executor = cancellable ? WorkflowExecutor.shared : WorkflowExecutor.settingsTest
             Task {
-                let result = await WorkflowExecutor.shared.execute(
+                let result = await executor.execute(
                     workflow: workflow,
                     input: inputText
                 )
@@ -259,7 +276,7 @@ final class LLMRefiner {
             profileLabel: activeProfile?.id ?? "<none>",
             suffixToAppend: suffixToAppend,
             isRetry: false,
-            generation: generation
+            generation: cancellable ? generation : nil
         )
         DispatchQueue.main.async { [weak self] in
             self?.runWhenWarm(generation: attempt.generation) {
@@ -284,8 +301,9 @@ final class LLMRefiner {
         let suffixToAppend: String
         let isRetry: Bool
         /// Send-time generation; preserved across the retry so a superseded job's
-        /// retry is still dropped by the generation guard.
-        let generation: Int
+        /// retry is still dropped by the generation guard. `nil` when the request is
+        /// not cancellable: `cancel()` leaves it alone.
+        let generation: Int?
 
         /// The one-shot retry: same request re-sent via the default (non-quick)
         /// queue with `isRetry` set.
@@ -328,13 +346,14 @@ final class LLMRefiner {
         let logTag = attempt.requestId.isEmpty ? "" : "[req=\(attempt.requestId)] "
         logger.debug("\(logTag)Request: \(url.absoluteString) model=\(attempt.model) mode=\(attempt.gatewayMode) profile=\(attempt.profileLabel) retry=\(attempt.isRetry)")
 
-        currentTask = URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
             self?.handleCompletion(
                 attempt: attempt, data: data, response: response, error: error,
                 logTag: logTag, completion: completion
             )
         }
-        currentTask?.resume()
+        if attempt.generation != nil { currentTask = task }
+        task.resume()
     }
 
     private static func requestBody(for attempt: RefineAttempt) -> [String: Any] {
@@ -445,7 +464,7 @@ final class LLMRefiner {
     /// turn, so a `cancel()` that raced the (background) completion is seen either
     /// before arming (generation guard drops it) or after (it cancelled the work /
     /// bumped the generation). Either ordering is caught.
-    private func scheduleRetry(generation: Int, afterSeconds: TimeInterval, _ body: @escaping () -> Void) {
+    private func scheduleRetry(generation: Int?, afterSeconds: TimeInterval, _ body: @escaping () -> Void) {
         DispatchQueue.main.async { [weak self] in
             self?.armRetry(generation: generation, afterSeconds: afterSeconds, body)
         }
@@ -455,20 +474,25 @@ final class LLMRefiner {
     /// generation, the retry is dropped here; otherwise the deferred work re-checks
     /// the generation before running `body`, so an interrupt during the wait also
     /// drops it. Internal for tests (see `scheduleRetryAfter`).
-    func armRetry(generation: Int, afterSeconds: TimeInterval, _ body: @escaping () -> Void) {
-        guard generation == self.generation else { return }  // superseded before arming
+    func armRetry(generation: Int?, afterSeconds: TimeInterval, _ body: @escaping () -> Void) {
+        guard isCurrent(generation) else { return }  // superseded before arming
         let work = DispatchWorkItem { [weak self] in
             self?.executeRetryIfCurrent(generation: generation, body)
         }
-        pendingRetryWork = work
+        if generation != nil { pendingRetryWork = work }
         scheduleRetryAfter(afterSeconds, work)
     }
 
     /// Run `body` only if the send-time `generation` is still current — i.e. no
     /// `cancel()` / interrupt happened since. Internal for tests.
-    func executeRetryIfCurrent(generation: Int, _ body: () -> Void) {
-        guard generation == self.generation else { return }  // superseded during wait
+    func executeRetryIfCurrent(generation: Int?, _ body: () -> Void) {
+        guard isCurrent(generation) else { return }  // superseded during wait
         body()
+    }
+
+    /// A request that is not cancellable has no generation, so it is never superseded.
+    private func isCurrent(_ generation: Int?) -> Bool {
+        generation == nil || generation == self.generation
     }
 
     /// Warmups sent and not answered yet. Main-queue only.
@@ -476,7 +500,7 @@ final class LLMRefiner {
 
     /// Refines held back until the warmup answers: usually one, more if a Settings
     /// test runs during a dictation. Main-queue only.
-    private var pendingSends: [DispatchWorkItem] = []
+    private var pendingSends: [(work: DispatchWorkItem, cancellable: Bool)] = []
 
     /// Longest a refine is held back: a cold process start plus reading the prompt
     /// takes about 11s. After that, sending anyway beats waiting on a stuck warmup.
@@ -485,8 +509,8 @@ final class LLMRefiner {
     /// Run `body` now, or once the warmup in flight has answered. Sending earlier
     /// makes both read the whole prompt side by side: the refine still dies at
     /// quick's timeout and the warmup takes twice as long. Internal for tests.
-    func runWhenWarm(generation: Int, _ body: @escaping () -> Void) {
-        guard generation == self.generation else { return }
+    func runWhenWarm(generation: Int?, _ body: @escaping () -> Void) {
+        guard isCurrent(generation) else { return }
         guard warmUpsInFlight > 0 else { return body() }
         var sent = false  // both the warmup's answer and the timer may run this
         let work = DispatchWorkItem { [weak self] in
@@ -494,7 +518,7 @@ final class LLMRefiner {
             sent = true
             self?.executeRetryIfCurrent(generation: generation, body)
         }
-        pendingSends.append(work)
+        pendingSends.append((work: work, cancellable: generation != nil))
         scheduleRetryAfter(Self.maxWarmUpWait, work)
     }
 
@@ -506,12 +530,15 @@ final class LLMRefiner {
         guard warmUpsInFlight == 0 else { return }
         let held = pendingSends
         pendingSends = []
-        for work in held {
-            work.perform()
-            work.cancel()
+        for send in held {
+            send.work.perform()
+            send.work.cancel()
         }
     }
 
+    /// Cancel the dictation refine. Its completion never fires, so only the job queue
+    /// may call this: it requeues the job itself. Anyone else would leave the queue
+    /// waiting for an answer that never comes, hence not part of `Refining`.
     func cancel() {
         // Bump first: invalidates any in-flight retry (armed or mid-schedule) even
         // if it races this call on the main queue.
@@ -520,8 +547,8 @@ final class LLMRefiner {
         currentTask = nil
         pendingRetryWork?.cancel()
         pendingRetryWork = nil
-        pendingSends.forEach { $0.cancel() }
-        pendingSends = []
+        pendingSends.filter { $0.cancellable }.forEach { $0.work.cancel() }
+        pendingSends.removeAll { $0.cancellable }
     }
 
     // MARK: - Mode dispatch
@@ -788,7 +815,7 @@ final class LLMRefiner {
             return
         }
         warmUpDidStart()
-        URLSession.shared.dataTask(with: request) { [weak self] _, response, error in
+        session.dataTask(with: request) { [weak self] _, response, error in
             let status = (response as? HTTPURLResponse)?.statusCode
             let ok = Self.warmUpSucceeded(statusCode: status, error: error)
             DispatchQueue.main.async {
@@ -940,7 +967,7 @@ final class LLMRefiner {
         }
         request.timeoutInterval = 2.0
 
-        URLSession.shared.dataTask(with: request) { data, _, error in
+        session.dataTask(with: request) { data, _, error in
             if let error {
                 DispatchQueue.main.async { completion(.failure(error)) }
                 return

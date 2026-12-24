@@ -90,7 +90,7 @@ final class ModelMemoryMonitorTests: XCTestCase {
 
     /// One body answers both GETs: the engine status and `/health`.
     private func refreshRows(llmEnabled: Bool) -> [ModelMemoryRow] {
-        HeldStubURLProtocol.reset(engineStatus:
+        HeldStubURLProtocol.reset(getBody:
             #"{"state":"cold","engine":null,"gateway":"ok","llm":{"model":"qwen","state":"cold"}}"#)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HeldStubURLProtocol.self]

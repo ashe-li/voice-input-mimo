@@ -192,4 +192,16 @@ final class LLMRefineRetryTests: XCTestCase {
         refiner.executeRetryIfCurrent(generation: refiner.currentGeneration) { ran = true }
         XCTAssertTrue(ran)
     }
+
+    /// A Settings test (no generation) keeps its retry when a dictation is cancelled.
+    func testRetryWithoutGeneration_SurvivesCancel() {
+        let refiner = LLMRefiner()
+        var captured: DispatchWorkItem?
+        refiner.scheduleRetryAfter = { _, work in captured = work }
+        var ran = false
+        refiner.armRetry(generation: nil, afterSeconds: 30) { ran = true }
+        refiner.cancel()
+        captured?.perform()
+        XCTAssertTrue(ran)
+    }
 }

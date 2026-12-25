@@ -163,6 +163,21 @@ final class RecordingJobQueueTests: XCTestCase {
         XCTAssertTrue(runner.dropped.isEmpty)
     }
 
+    // MARK: - Interrupting recording yields no segment
+
+    func test_interruptedRefine_resumesWhenNewRecordingYieldsNoSegment() {
+        let first = makeJob(duration: 8.0)
+        queue.enqueueHead(first)
+        runner.completeASR(for: first, with: "內容")
+        queue.interruptForNewSegment()
+
+        queue.runNextIfIdle()
+
+        XCTAssertEqual(first.stage, .llmInflight(asr: "內容"))
+        runner.completeLLM(for: first, with: "Content")
+        XCTAssertEqual(runner.completed.map { $0.jobId }, [first.id])
+    }
+
     // MARK: - LLM failure degrades to ASR-only paste
 
     func test_llmFailure_pastesASRAsFallback() {

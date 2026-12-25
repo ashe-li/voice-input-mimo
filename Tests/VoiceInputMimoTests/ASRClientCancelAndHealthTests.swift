@@ -1,21 +1,24 @@
 import XCTest
 @testable import VoiceInputMimo
 
-/// Stub transport. GETs (health, engine status) answer immediately; transcription requests
-/// are held until `releaseHeld()`, so a test can line up "user request in flight
-/// + warmup in flight" deterministically. Nothing reaches the network.
+/// Stub transport. GETs (health, engine status, models) answer immediately; POSTs
+/// (transcription, chat completion) are held until `releaseHeld()`, so a test can
+/// line up "user request in flight + another in flight" deterministically. Nothing
+/// reaches the network.
 final class HeldStubURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var held: [HeldStubURLProtocol] = []
-    private static var transcriptionCount = 0
-    private static var statusBody = ""
+    private static var postCount = 0
+    private static var getBody = ""
+    private static var postBody = ""
     private static var urls: [String] = []
 
-    static func reset(engineStatus: String) {
+    static func reset(getBody: String, postBody: String = #"{"text":"ok"}"#) {
         lock.lock(); defer { lock.unlock() }
         held = []
-        transcriptionCount = 0
-        statusBody = engineStatus
+        postCount = 0
+        Self.getBody = getBody
+        Self.postBody = postBody
         urls = []
     }
 
@@ -24,17 +27,18 @@ final class HeldStubURLProtocol: URLProtocol {
         return urls
     }
 
-    static var transcriptions: Int {
+    static var posts: Int {
         lock.lock(); defer { lock.unlock() }
-        return transcriptionCount
+        return postCount
     }
 
     static func releaseHeld() {
         lock.lock()
         let pending = held
         held = []
+        let body = postBody
         lock.unlock()
-        pending.forEach { $0.respond(#"{"text":"ok"}"#) }
+        pending.forEach { $0.respond(body) }
     }
 
     private var stopped = false
@@ -45,14 +49,14 @@ final class HeldStubURLProtocol: URLProtocol {
     override func startLoading() {
         Self.lock.lock()
         Self.urls.append(request.url?.absoluteString ?? "")
-        let status = Self.statusBody
+        let status = Self.getBody
         Self.lock.unlock()
         if request.httpMethod == "GET" {
             respond(status)
             return
         }
         Self.lock.lock()
-        Self.transcriptionCount += 1
+        Self.postCount += 1
         Self.held.append(self)
         Self.lock.unlock()
     }
@@ -102,7 +106,7 @@ final class ASRClientCancelAndHealthTests: XCTestCase {
     private static let warmStatus = #"{"state":"ready","ownership":"spawned","engine":{"asr":{"loaded":true}}}"#
 
     private func stubClient(engineStatus: String = warmStatus) -> ASRClient {
-        HeldStubURLProtocol.reset(engineStatus: engineStatus)
+        HeldStubURLProtocol.reset(getBody: engineStatus)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HeldStubURLProtocol.self]
         return ASRClient(session: URLSession(configuration: config))
@@ -133,10 +137,10 @@ final class ASRClientCancelAndHealthTests: XCTestCase {
 
         // Wait until both transcription requests are in flight, then cancel.
         let deadline = Date().addingTimeInterval(2)
-        while HeldStubURLProtocol.transcriptions < 2, Date() < deadline {
+        while HeldStubURLProtocol.posts < 2, Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
         }
-        XCTAssertEqual(HeldStubURLProtocol.transcriptions, 2)
+        XCTAssertEqual(HeldStubURLProtocol.posts, 2)
         client.cancel()
         HeldStubURLProtocol.releaseHeld()
 
@@ -193,7 +197,7 @@ final class ASRClientCancelAndHealthTests: XCTestCase {
             done.fulfill()
         }
         let deadline = Date().addingTimeInterval(2)
-        while HeldStubURLProtocol.transcriptions < 1, Date() < deadline {
+        while HeldStubURLProtocol.posts < 1, Date() < deadline {
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
         }
         HeldStubURLProtocol.releaseHeld()

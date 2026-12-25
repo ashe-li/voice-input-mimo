@@ -18,8 +18,6 @@ protocol Refining: AnyObject {
         force: Bool,
         completion: @escaping (Result<String, Error>) -> Void
     )
-
-    func cancel()
 }
 
 extension Refining {

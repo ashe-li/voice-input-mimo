@@ -183,6 +183,7 @@ ASR engine 是 OpenAI Whisper-compatible：
 - `language`（可選）— `auto`（預設）/ `zh` / `en`
 - `response_format`（可選）— `json`（預設）/ `text`
 - `output_locale`（可選）— `zh-TW`（預設，做簡→繁 + IT 詞彙轉換）/ `none`
+- `disfluency`（可選）— `off`（預設）/ `rules`：簡→繁之後用規則刪「呃、嗯」、合併「資資料」「我我」這類重複字，只在 `zh-TW` 生效。沒帶這個欄位時看環境變數 `ENGINE_DISFLUENCY`（預設 `off`）。引擎也服務需要逐字稿的 client，所以建議逐次請求開啟，不要改環境變數。規則見 [`engine/disfluency.py`](engine/disfluency.py)
 
 回應範例：
 

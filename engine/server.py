@@ -39,7 +39,7 @@ from engine.adaptive_idle import AdaptiveIdleWindow
 from engine.asr_budget import GenerationStats, compute_max_new_tokens, transcribe_with_budget
 from engine.lifecycle import LazyModel
 from engine.logsetup import emit_request_jsonl, setup_logging
-from engine import zhtw_rules
+from engine import disfluency, zhtw_rules
 from engine.memory import MemoryTracker
 from engine.qwen_remote import RemoteQwenCacheManager
 
@@ -59,6 +59,12 @@ ZHTW_RULESET_PATH = Path(os.environ.get(
     "MIMO_ZHTW_RULESET",
     str(_REPO_ROOT.parent / "voice-input-mimo" / "server" / "zhtw_ruleset.json"),
 ))
+
+# Filler / stutter cleanup after zh-TW conversion (engine/disfluency.py). Off by
+# default: this engine also serves clients that want a verbatim transcript. A
+# request opts in with the form field `disfluency=rules`; this env var only sets
+# what happens when the field is absent.
+DISFLUENCY_DEFAULT = disfluency.resolve_mode(os.environ.get("ENGINE_DISFLUENCY"), "off")
 
 METAL_CACHE_LIMIT_MB = int(os.environ.get("ENGINE_METAL_CACHE_LIMIT_MB", "1024"))
 
@@ -149,7 +155,7 @@ def _zhtw_swap(text: str) -> str:
     return zhtw_rules.swap(text, _load_zhtw_table())
 
 
-def _post_process(text: str, locale: str) -> str:
+def _post_process(text: str, locale: str, disfluency_mode: str = "off") -> str:
     if locale == "none" or not text:
         return text
     if locale == "zh-TW":
@@ -160,7 +166,7 @@ def _post_process(text: str, locale: str) -> str:
                 out = cc.convert(out)
             except Exception as e:
                 log.warning(f"OpenCC convert failed: {e}")
-        return _zhtw_swap(out)
+        return disfluency.apply(_zhtw_swap(out), disfluency_mode)
     return text
 
 
@@ -301,6 +307,7 @@ def health():
         "precision": PRECISION,
         "opencc_config": OPENCC_CONFIG or "off",
         "zhtw_rules_loaded": len(_zhtw_table or {}),
+        "disfluency_default": DISFLUENCY_DEFAULT,
     }
 
 
@@ -322,6 +329,7 @@ async def transcribe(
     model: Optional[str] = Form(None),
     response_format: Optional[str] = Form("json"),
     output_locale: Optional[str] = Form(None),
+    disfluency_field: Optional[str] = Form(None, alias="disfluency"),
 ):
     request_id = (
         request.headers.get("X-Request-Id")
@@ -329,6 +337,7 @@ async def transcribe(
         or ""
     ).strip() or f"engine-{int(time.time()*1000)}"
     received_at = time.time()
+    disfluency_mode = disfluency.resolve_mode(disfluency_field, DISFLUENCY_DEFAULT)
     loop = asyncio.get_running_loop()
     raw = await file.read()
     if len(raw) > MAX_AUDIO_BYTES:
@@ -398,7 +407,7 @@ async def transcribe(
         if locale.lower() == "zh-tw":
             locale = "zh-TW"
         t1 = time.perf_counter()
-        text = _post_process(raw_text, locale)
+        text = _post_process(raw_text, locale, disfluency_mode)
         cc_elapsed = time.perf_counter() - t1
 
         log.info(
@@ -415,6 +424,7 @@ async def transcribe(
             "raw_text": raw_text if text != raw_text else None,
             "language": lang,
             "output_locale": locale,
+            "disfluency": disfluency_mode,
             "duration_ms": int((asr_elapsed + cc_elapsed) * 1000),
             "request_id": request_id,
             **gen_stats.as_log_fields(),
@@ -448,6 +458,7 @@ async def transcribe(
             "audio_fmt": audio_fmt,
             "language": (language or DEFAULT_LANGUAGE).lower(),
             "output_locale": output_locale or "zh-TW",
+            "disfluency": disfluency_mode,
             "cold_load": cold_load,
             "asr_elapsed_ms": int(asr_elapsed * 1000),
             "post_elapsed_ms": int(cc_elapsed * 1000),

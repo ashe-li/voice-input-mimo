@@ -37,14 +37,43 @@ final class ASRClient {
         set { UserDefaults.standard.set(newValue, forKey: "asrOutputLocale") }
     }
 
+    /// Drop fillers and stutters (呃, 我我) in raw-ASR mode. Off by default.
+    /// Only a preference: `shouldRemoveDisfluency` decides per recording.
+    var disfluencyCleanup: Bool {
+        get { UserDefaults.standard.bool(forKey: "asrDisfluencyCleanup") }
+        set { UserDefaults.standard.set(newValue, forKey: "asrDisfluencyCleanup") }
+    }
+
+    /// Ask the engine for rule-based cleanup only when its output is pasted as is.
+    /// The LLM modes already clean the text themselves, and a parked recording is
+    /// kept verbatim for later use.
+    static func shouldRemoveDisfluency(enabled: Bool, llmWillRun: Bool, isPark: Bool) -> Bool {
+        enabled && !llmWillRun && !isPark
+    }
+
+    /// Text fields of the transcription form. `disfluency` is left out unless it is
+    /// wanted, so the request is unchanged while the setting is off.
+    static func formFields(
+        language: String, outputLocale: String, mode: String, removeDisfluency: Bool
+    ) -> [(name: String, value: String)] {
+        let base = [
+            (name: "language", value: language),
+            (name: "output_locale", value: outputLocale),
+            (name: "mode", value: mode),
+        ]
+        return removeDisfluency ? base + [(name: "disfluency", value: "rules")] : base
+    }
+
     private var currentTask: URLSessionDataTask?
 
     /// `cancellable`: whether `cancel()` should target this request. User jobs are
     /// cancellable; internal probes (warmup / smoke) pass `false` so they never take
     /// over the single cancel handle from an in-flight user request.
+    /// `removeDisfluency`: see `shouldRemoveDisfluency`.
     func transcribe(
         wavURL: URL,
         cancellable: Bool = true,
+        removeDisfluency: Bool = false,
         onArchived: ((URL) -> Void)? = nil,
         completion: @escaping (Result<TranscribeResult, Error>) -> Void
     ) {
@@ -90,9 +119,15 @@ final class ASRClient {
         body.append(crlf.data(using: .utf8)!)
 
         // form fields
-        appendField("language", language)
-        appendField("output_locale", outputLocale)
-        appendField("mode", Self.gatewayMode(audioBytes: audioData.count))
+        let fields = Self.formFields(
+            language: language,
+            outputLocale: outputLocale,
+            mode: Self.gatewayMode(audioBytes: audioData.count),
+            removeDisfluency: removeDisfluency
+        )
+        for field in fields {
+            appendField(field.name, field.value)
+        }
 
         // close
         body.append("--\(boundary)--\(crlf)".data(using: .utf8)!)

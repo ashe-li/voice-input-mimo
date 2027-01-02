@@ -74,6 +74,10 @@ DMG 內附 `README-INSTALL.txt`（中英雙語）有同樣的步驟。
 
 當前模式會顯示在 menu bar 圖示旁的標題（例：`輸出模式：英文翻譯`）。
 
+### 原文模式去除贅字
+
+`Settings → 語音辨識 → 去除贅字與重複字`，預設關閉。打開後，「中文 ASR 原文」模式貼上前會刪掉「呃、嗯」並合併「我我」這類重複字，不經過 LLM。LLM 模式和 Park mode 不受影響。歷史紀錄與 trace 存的也是清理後的文字，模型原文看 engine 的 `transcribe.jsonl`。
+
 ### 複合情境的自動路由
 
 選「中文 複合情境」後，[`StructureRouter`](Sources/VoiceInputMimo/Prompts/StructureRouter.swift) 會看 ASR 出來的中文內容裡有哪些關鍵字，自動選 template：

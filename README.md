@@ -74,6 +74,10 @@ DMG 內附 `README-INSTALL.txt`（中英雙語）有同樣的步驟。
 
 當前模式會顯示在 menu bar 圖示旁的標題（例：`輸出模式：英文翻譯`）。
 
+### 原文模式去除贅字
+
+`Settings → 語音辨識 → 去除贅字與重複字`，預設關閉。打開後，「中文 ASR 原文」模式貼上前會刪掉「呃、嗯」並合併「我我」這類重複字，不經過 LLM。LLM 模式和 Park mode 不受影響。歷史紀錄與 trace 存的也是清理後的文字，模型原文看 engine 的 `transcribe.jsonl`。
+
 ### 複合情境的自動路由
 
 選「中文 複合情境」後，[`StructureRouter`](Sources/VoiceInputMimo/Prompts/StructureRouter.swift) 會看 ASR 出來的中文內容裡有哪些關鍵字，自動選 template：
@@ -183,6 +187,7 @@ ASR engine 是 OpenAI Whisper-compatible：
 - `language`（可選）— `auto`（預設）/ `zh` / `en`
 - `response_format`（可選）— `json`（預設）/ `text`
 - `output_locale`（可選）— `zh-TW`（預設，做簡→繁 + IT 詞彙轉換）/ `none`
+- `disfluency`（可選）— `off`（預設）/ `rules`：簡→繁之後用規則刪「呃、嗯」、合併「資資料」「我我」這類重複字，只在 `zh-TW` 生效。沒帶這個欄位時看環境變數 `ENGINE_DISFLUENCY`（預設 `off`）。引擎也服務需要逐字稿的 client，所以建議逐次請求開啟，不要改環境變數。規則見 [`engine/disfluency.py`](engine/disfluency.py)
 
 回應範例：
 

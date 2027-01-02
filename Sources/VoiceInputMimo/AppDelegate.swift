@@ -1307,8 +1307,15 @@ extension AppDelegate: JobRunner {
     }
 
     private func transcribeJob(_ job: RecordingJob, completion: @escaping (Result<String, Error>) -> Void) {
+        let refiner = LLMRefiner.shared
         ASRClient.shared.transcribe(
             wavURL: job.wavURL,
+            removeDisfluency: ASRClient.shouldRemoveDisfluency(
+                enabled: ASRClient.shared.disfluencyCleanup,
+                // Same condition `runLLM` uses to fall back to raw ASR.
+                llmWillRun: refiner.isEnabled && refiner.isConfigured,
+                isPark: job.isPark
+            ),
             onArchived: { archivedURL in
                 // Repoint trace audioPath to the persistent archive copy so
                 // downstream fixture export / replay can find the file after

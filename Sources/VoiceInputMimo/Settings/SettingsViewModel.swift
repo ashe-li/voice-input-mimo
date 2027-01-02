@@ -31,6 +31,7 @@ final class SettingsViewModel {
     var asrBaseURL: String = ""
     var asrLanguage: String = "auto"
     var asrOutputLocale: String = "zh-TW"
+    var asrDisfluencyCleanup: Bool = false
     var asrProbeStatus: StatusLine = .idle
 
     // MARK: - LLM refinement
@@ -74,6 +75,7 @@ final class SettingsViewModel {
         asrBaseURL = asr.baseURL
         asrLanguage = asr.language
         asrOutputLocale = asr.outputLocale
+        asrDisfluencyCleanup = asr.disfluencyCleanup
 
         llmEnabled = refiner.isEnabled
         llmEnglishMode = (refiner as? LLMRefiner)?.claudeCodeModeEnabled ?? false
@@ -97,6 +99,7 @@ final class SettingsViewModel {
         asr.baseURL = asrBaseURL
         asr.language = asrLanguage
         asr.outputLocale = asrOutputLocale
+        asr.disfluencyCleanup = asrDisfluencyCleanup
 
         // Mirror the AppKit form's invariant: enabling English mode implies
         // LLM enabled. Pure cleanup mode keeps LLM enabled flag user-driven.
